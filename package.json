@@ -1,0 +1,33 @@
+{
+  "name": "emk-backing-track-studio",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "postinstall": "node scripts/copy-worklet.mjs"
+  },
+  "dependencies": {
+    "@karaplay/file-coder": "^1.5.6",
+    "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
+    "@tonejs/midi": "^2.0.28",
+    "buffer": "^6.0.3",
+    "dexie": "^4.0.11",
+    "fflate": "^0.8.3",
+    "idb-keyval": "^6.3.0",
+    "lucide-react": "^0.468.0",
+    "midi-file": "^1.2.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "spessasynth_lib": "^4.4.10"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "~5.7.2",
+    "vite": "^6.0.7"
+  }
+}
