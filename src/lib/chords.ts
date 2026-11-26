@@ -5,6 +5,14 @@ import type { ChordRecord } from '../types';
 export const CHORD_ANALYSIS_VERSION = 2;
 
 const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+/** Flat spelling for the same pitch classes (used when preferring flats in display). */
+const flatNames = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
+const rootIndex: Record<string, number> = {
+  C: 0, 'C#': 1, Db: 1, D: 2, 'D#': 3, Eb: 3, E: 4, F: 5,
+  'F#': 6, Gb: 6, G: 7, 'G#': 8, Ab: 8, A: 9, 'A#': 10, Bb: 10, B: 11
+};
+/** Prefer flat spelling for A#→Bb, D#→Eb, G#→Ab (C#/F# stay sharp). */
+const preferFlat = new Set([3, 8, 10]);
 const triads: Record<string, number[]> = {
   '': [0, 4, 7],
   m: [0, 3, 7],
@@ -151,9 +159,11 @@ export function analyzeChords(midiBytes: ArrayBuffer, songId: string): ChordReco
 }
 
 export function transposeChord(symbol: string, semitones: number): string {
-  const match = symbol.match(/^([A-G]#?)(.*)$/);
+  const match = symbol.match(/^([A-G][#b]?)(.*)$/);
   if (!match) return symbol;
-  const index = names.indexOf(match[1]);
-  if (index < 0) return symbol;
-  return names[(index + semitones + 120) % 12] + match[2];
+  const index = rootIndex[match[1]];
+  if (index === undefined) return symbol;
+  const out = (index + semitones + 120) % 12;
+  const root = preferFlat.has(out) ? flatNames[out] : names[out];
+  return root + match[2];
 }

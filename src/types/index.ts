@@ -36,6 +36,8 @@ export interface SongRecord {
   lastModified: number;
   title: string;
   artist: string;
+  /** Release year from EMK metadata when available. */
+  year?: number;
   key: string;
   tempo: number;
   ppq: number;
@@ -59,6 +61,11 @@ export interface SongRecord {
   keyShift?: number;
   /** Playback speed percent (50–150), remembered per song. */
   tempoPercent?: number;
+  /** Capo fret (0–11): chord shapes are shown this many semitones lower; sound is unchanged. */
+  capo?: number;
+  favorite?: boolean;
+  /** Last time playback started (ms since epoch). */
+  lastPlayedAt?: number;
   importedAt: number;
   decodedAt?: number;
 }
@@ -69,6 +76,20 @@ export interface SongSession {
   midiBuffer: ArrayBuffer;
   file?: File;
 }
+
+export interface Playlist {
+  id: string;
+  name: string;
+  createdAt: number;
+  count: number;
+}
+
+export type LibraryView =
+  | { kind: 'all' }
+  | { kind: 'recent' }
+  | { kind: 'favorites' }
+  | { kind: 'playlists' }
+  | { kind: 'playlist'; id: string };
 
 export interface ChordRecord {
   id: string;

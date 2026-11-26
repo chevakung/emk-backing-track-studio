@@ -40,6 +40,7 @@ export interface SongPackPrefs {
   version: number;
   keyShift: number;
   tempoPercent: number;
+  capo?: number;
   title?: string;
   artist?: string;
   key?: string;
@@ -91,6 +92,7 @@ export function buildSongPack(input: {
   artist?: string;
   keyShift: number;
   tempoPercent: number;
+  capo?: number;
   titleManual?: boolean;
   artistManual?: boolean;
   keyManual?: boolean;
@@ -112,6 +114,7 @@ export function buildSongPack(input: {
     version: PACK_VERSION,
     keyShift: input.keyShift,
     tempoPercent: input.tempoPercent,
+    capo: input.capo ?? 0,
     title: input.title,
     artist: input.artist,
     key: input.key,
@@ -194,6 +197,7 @@ export function parseSongPack(data: ArrayBuffer | Uint8Array): ParsedSongPack {
       version: prefs.version ?? PACK_VERSION,
       keyShift: Number(prefs.keyShift ?? 0),
       tempoPercent: Number(prefs.tempoPercent ?? 100),
+      capo: Math.max(0, Math.min(11, Number(prefs.capo ?? 0) || 0)),
       title: prefs.title,
       artist: prefs.artist,
       key: prefs.key,

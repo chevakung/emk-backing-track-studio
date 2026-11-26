@@ -4,6 +4,7 @@ import { Buffer } from 'buffer';
 import type { SongRecord, TrackMix } from '../types';
 import { DRUM_CATEGORIES, drumCategoryOf, readTrackVolumes } from './trackRouting';
 import { buildLyricTimeline, fallbackLinesFromRaw, LYRIC_SYNC_VERSION } from './lyrics';
+import { parseSongYear } from './recommend';
 
 const safeString = (value: unknown, fallback = '') => (typeof value === 'string' ? value.trim() : fallback);
 const bytes = (value: unknown): Uint8Array | null => {
@@ -56,7 +57,7 @@ export type DecodeResult = {
   midiBuffer?: ArrayBuffer;
 };
 
-export type EmkPeekInfo = { title: string; artist: string };
+export type EmkPeekInfo = { title: string; artist: string; year?: number };
 
 /**
  * Fast read of title/artist from EMK songInfo (and lyric header fallback).
@@ -69,10 +70,12 @@ export async function peekEmkInfo(file: File): Promise<EmkPeekInfo> {
     const infoBytes = bytes(decoded.songInfo);
     let title = '';
     let artist = '';
+    let year: number | undefined;
     if (infoBytes) {
       const info = parseSongInfoClient(Buffer.from(infoBytes)) as Record<string, unknown>;
       title = safeString(info.TITLE ?? info.title, '');
       artist = safeString(info.ARTIST ?? info.artist, '');
+      year = parseSongYear(info);
     }
     if ((!title || !artist) && (decoded.lyric || decoded.lyrics)) {
       const lyricBytes = bytes(decoded.lyric ?? decoded.lyrics);
@@ -88,7 +91,7 @@ export async function peekEmkInfo(file: File): Promise<EmkPeekInfo> {
         if (!artist && useful[1]) artist = useful[1].replace(/^(ศิลปิน|art(ist)?)\s*[:：]\s*/i, '');
       }
     }
-    return { title: title || fallbackTitle, artist };
+    return { title: title || fallbackTitle, artist, year };
   } catch {
     return { title: fallbackTitle, artist: '' };
   }
@@ -161,7 +164,8 @@ export async function decodeEmk(
         name: track.name || track.instrument.name || `Track ${index + 1}`,
         channels: [track.channel],
         family: instrumentFamily(program),
-        muted: false,
+        // MIDI channel 9 (1-based, stored as 8) is the guide/melody line — mute by default.
+        muted: track.channel === 8,
         solo: false,
         volume: authorVolumes.get(index) ?? 100,
         baseVolume: authorVolumes.get(index) ?? 100
@@ -204,6 +208,7 @@ export async function decodeEmk(
     const artist = safeString(info.ARTIST ?? info.artist, '');
     base.title = title || fallbackTitle;
     base.artist = artist;
+    base.year = parseSongYear(info as Record<string, unknown>);
     base.key = inferKey(midi);
     base.tempo = Math.round(tempo);
     base.ppq = ppq;

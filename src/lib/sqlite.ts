@@ -1,5 +1,5 @@
 import sqlite3InitModule, { type Database, type Sqlite3Static } from '@sqlite.org/sqlite-wasm';
-import type { ChordRecord, GroupMix, LibraryRoot, SongRecord, TrackMix } from '../types';
+import type { ChordRecord, GroupMix, LibraryRoot, LibraryView, Playlist, SongRecord, TrackMix } from '../types';
 
 const DB_FILE = 'library-meta.sqlite3';
 const PAGE_DEFAULT = 80;
@@ -131,11 +131,27 @@ function migrate(database: Database) {
       solo INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_groups_song ON groups(songId);
+    CREATE TABLE IF NOT EXISTS playlists (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      createdAt INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS playlist_songs (
+      playlistId TEXT NOT NULL,
+      songId TEXT NOT NULL,
+      position INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (playlistId, songId)
+    );
+    CREATE INDEX IF NOT EXISTS idx_playlist_songs_song ON playlist_songs(songId);
   `);
   // Additive columns for older OPFS DB files (CREATE IF NOT EXISTS does not add new cols).
   for (const sql of [
     'ALTER TABLE songs ADD COLUMN keyShift INTEGER NOT NULL DEFAULT 0',
-    'ALTER TABLE songs ADD COLUMN tempoPercent INTEGER NOT NULL DEFAULT 100'
+    'ALTER TABLE songs ADD COLUMN tempoPercent INTEGER NOT NULL DEFAULT 100',
+    'ALTER TABLE songs ADD COLUMN capo INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE songs ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE songs ADD COLUMN lastPlayedAt INTEGER',
+    'ALTER TABLE songs ADD COLUMN year INTEGER'
   ]) {
     try { database.exec(sql); } catch { /* already exists */ }
   }
@@ -184,6 +200,7 @@ function rowToSong(r: Record<string, unknown>): SongRecord {
     lastModified: Number(r.lastModified ?? 0),
     title: String(r.title),
     artist: String(r.artist ?? ''),
+    year: r.year == null ? undefined : Number(r.year),
     key: String(r.key ?? '—'),
     tempo: Number(r.tempo ?? 0),
     ppq: Number(r.ppq ?? 480),
@@ -205,6 +222,9 @@ function rowToSong(r: Record<string, unknown>): SongRecord {
     keyManual: Boolean(r.keyManual),
     keyShift: Number(r.keyShift ?? 0),
     tempoPercent: Number(r.tempoPercent ?? 100),
+    capo: Number(r.capo ?? 0),
+    favorite: Boolean(r.favorite),
+    lastPlayedAt: r.lastPlayedAt == null ? undefined : Number(r.lastPlayedAt),
     importedAt: Number(r.importedAt),
     decodedAt: r.decodedAt == null ? undefined : Number(r.decodedAt)
   };
@@ -241,6 +261,7 @@ export async function deleteRoot(rootId: string) {
       d.exec({ sql: 'DELETE FROM chords WHERE songId = ?', bind: [id] });
       d.exec({ sql: 'DELETE FROM tracks WHERE songId = ?', bind: [id] });
       d.exec({ sql: 'DELETE FROM groups WHERE songId = ?', bind: [id] });
+      d.exec({ sql: 'DELETE FROM playlist_songs WHERE songId = ?', bind: [id] });
     }
     d.exec({ sql: 'DELETE FROM songs WHERE rootId = ?', bind: [rootId] });
     d.exec({ sql: 'DELETE FROM roots WHERE id = ?', bind: [rootId] });
@@ -306,32 +327,139 @@ export async function listSongsNeedingTitlePeek(limit = 40): Promise<SongRecord[
   return rows.map(rowToSong);
 }
 
-export async function countSongs(query = ''): Promise<number> {
-  await openLibraryDb();
+const ALL_VIEW: LibraryView = { kind: 'all' };
+
+/** FROM / WHERE / ORDER BY for a library view plus an optional text search. */
+function buildSongQuery(query: string, view: LibraryView) {
   const q = query.trim().toLowerCase();
-  if (!q) return Number(requireDb().selectValue('SELECT COUNT(*) FROM songs') ?? 0);
-  const like = `%${q}%`;
-  return Number(requireDb().selectValue(
-    `SELECT COUNT(*) FROM songs WHERE lower(title) LIKE ? OR lower(artist) LIKE ? OR lower(fileCode) LIKE ? OR lower(fileName) LIKE ?`,
-    [like, like, like, like]
-  ) ?? 0);
+  let from = 'songs';
+  const fromBinds: (string | number)[] = [];
+  const where: string[] = [];
+  const whereBinds: (string | number)[] = [];
+  let order = 'songs.title COLLATE NOCASE';
+  switch (view.kind) {
+    case 'recent':
+      where.push('songs.lastPlayedAt IS NOT NULL');
+      order = 'songs.lastPlayedAt DESC';
+      break;
+    case 'favorites':
+      where.push('songs.favorite = 1');
+      break;
+    case 'playlists':
+      where.push('songs.id IN (SELECT songId FROM playlist_songs)');
+      break;
+    case 'playlist':
+      from = 'songs JOIN playlist_songs ps ON ps.songId = songs.id AND ps.playlistId = ?';
+      fromBinds.push(view.id);
+      order = 'ps.position, songs.title COLLATE NOCASE';
+      break;
+    default:
+      break;
+  }
+  if (q) {
+    const like = `%${q}%`;
+    where.push('(lower(songs.title) LIKE ? OR lower(songs.artist) LIKE ? OR lower(songs.fileCode) LIKE ? OR lower(songs.fileName) LIKE ?)');
+    whereBinds.push(like, like, like, like);
+  }
+  return {
+    from,
+    where: where.length ? `WHERE ${where.join(' AND ')}` : '',
+    order,
+    binds: [...fromBinds, ...whereBinds]
+  };
 }
 
-export async function searchSongs(query = '', offset = 0, limit = PAGE_DEFAULT): Promise<SongRecord[]> {
+export async function countSongs(query = '', view: LibraryView = ALL_VIEW): Promise<number> {
   await openLibraryDb();
-  const q = query.trim().toLowerCase();
-  const sql = q
-    ? `SELECT * FROM songs WHERE lower(title) LIKE ? OR lower(artist) LIKE ? OR lower(fileCode) LIKE ? OR lower(fileName) LIKE ?
-       ORDER BY title COLLATE NOCASE LIMIT ? OFFSET ?`
-    : `SELECT * FROM songs ORDER BY title COLLATE NOCASE LIMIT ? OFFSET ?`;
-  const bind = q ? [`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, limit, offset] : [limit, offset];
+  const b = buildSongQuery(query, view);
+  // sqlite-wasm rejects an empty bind array for a statement without parameters.
+  return Number(requireDb().selectValue(`SELECT COUNT(*) FROM ${b.from} ${b.where}`, b.binds.length ? b.binds : undefined) ?? 0);
+}
+
+export async function searchSongs(
+  query = '',
+  offset = 0,
+  limit = PAGE_DEFAULT,
+  view: LibraryView = ALL_VIEW
+): Promise<SongRecord[]> {
+  await openLibraryDb();
+  const b = buildSongQuery(query, view);
   const rows = requireDb().exec({
-    sql,
-    bind,
+    sql: `SELECT songs.* FROM ${b.from} ${b.where} ORDER BY ${b.order} LIMIT ? OFFSET ?`,
+    bind: [...b.binds, limit, offset],
     rowMode: 'object',
     returnValue: 'resultRows'
   }) as Record<string, unknown>[];
   return rows.map(rowToSong);
+}
+
+export async function getLibraryCounts(): Promise<{ all: number; favorites: number; recent: number; playlisted: number }> {
+  await openLibraryDb();
+  const d = requireDb();
+  const n = (sql: string) => Number(d.selectValue(sql) ?? 0);
+  return {
+    all: n('SELECT COUNT(*) FROM songs'),
+    favorites: n('SELECT COUNT(*) FROM songs WHERE favorite = 1'),
+    recent: n('SELECT COUNT(*) FROM songs WHERE lastPlayedAt IS NOT NULL'),
+    playlisted: n('SELECT COUNT(*) FROM songs WHERE id IN (SELECT songId FROM playlist_songs)')
+  };
+}
+
+export async function listPlaylists(): Promise<Playlist[]> {
+  await openLibraryDb();
+  const rows = requireDb().exec({
+    sql: `SELECT p.id, p.name, p.createdAt,
+            (SELECT COUNT(*) FROM playlist_songs ps WHERE ps.playlistId = p.id) AS count
+          FROM playlists p ORDER BY p.createdAt`,
+    rowMode: 'object',
+    returnValue: 'resultRows'
+  }) as Record<string, unknown>[];
+  return rows.map((o) => ({ id: String(o.id), name: String(o.name), createdAt: Number(o.createdAt), count: Number(o.count ?? 0) }));
+}
+
+export async function createPlaylist(name: string): Promise<Playlist> {
+  await openLibraryDb();
+  const playlist: Playlist = { id: crypto.randomUUID(), name: name.trim() || 'เพลย์ลิสต์ใหม่', createdAt: Date.now(), count: 0 };
+  requireDb().exec({
+    sql: 'INSERT INTO playlists (id, name, createdAt) VALUES (?, ?, ?)',
+    bind: [playlist.id, playlist.name, playlist.createdAt]
+  });
+  schedulePersist();
+  return playlist;
+}
+
+export async function renamePlaylist(id: string, name: string) {
+  await openLibraryDb();
+  requireDb().exec({ sql: 'UPDATE playlists SET name = ? WHERE id = ?', bind: [name.trim() || 'เพลย์ลิสต์', id] });
+  schedulePersist();
+}
+
+export async function deletePlaylist(id: string) {
+  await openLibraryDb();
+  const d = requireDb();
+  d.exec({ sql: 'DELETE FROM playlist_songs WHERE playlistId = ?', bind: [id] });
+  d.exec({ sql: 'DELETE FROM playlists WHERE id = ?', bind: [id] });
+  schedulePersist();
+}
+
+export async function playlistIdsForSong(songId: string): Promise<string[]> {
+  await openLibraryDb();
+  return (requireDb().selectValues('SELECT playlistId FROM playlist_songs WHERE songId = ?', [songId]) ?? []).map(String);
+}
+
+export async function setSongInPlaylist(playlistId: string, songId: string, inList: boolean) {
+  await openLibraryDb();
+  const d = requireDb();
+  if (inList) {
+    const next = Number(d.selectValue('SELECT COALESCE(MAX(position), 0) + 1 FROM playlist_songs WHERE playlistId = ?', [playlistId]) ?? 1);
+    d.exec({
+      sql: 'INSERT OR IGNORE INTO playlist_songs (playlistId, songId, position) VALUES (?, ?, ?)',
+      bind: [playlistId, songId, next]
+    });
+  } else {
+    d.exec({ sql: 'DELETE FROM playlist_songs WHERE playlistId = ? AND songId = ?', bind: [playlistId, songId] });
+  }
+  schedulePersist();
 }
 
 export async function getSong(id: string): Promise<SongRecord | undefined> {
@@ -352,14 +480,14 @@ export async function updateSong(id: string, patch: Partial<SongRecord>) {
   const next = { ...cur, ...patch };
   requireDb().exec({
     sql: `UPDATE songs SET
-      title=?, artist=?, key=?, tempo=?, ppq=?, duration=?, trackCount=?, channels=?, checksum=?,
+      title=?, artist=?, year=?, key=?, tempo=?, ppq=?, duration=?, trackCount=?, channels=?, checksum=?,
       tempoMap=?, lyricsText=?, lyricEvents=?, lyricLines=?, lyricWarnings=?, lyricSyncVersion=?,
       isZxioFormat=?, decodeStatus=?, decodeMessage=?, titleManual=?, artistManual=?, keyManual=?,
-      keyShift=?, tempoPercent=?,
+      keyShift=?, tempoPercent=?, capo=?, favorite=?, lastPlayedAt=?,
       decodedAt=?, size=?, lastModified=?, fileCode=?
       WHERE id=?`,
     bind: [
-      next.title, next.artist, next.key, next.tempo, next.ppq, next.duration, next.trackCount,
+      next.title, next.artist, next.year ?? null, next.key, next.tempo, next.ppq, next.duration, next.trackCount,
       JSON.stringify(next.channels ?? []), next.checksum,
       next.tempoMap ? JSON.stringify(next.tempoMap) : null,
       next.lyricsText ?? null,
@@ -371,6 +499,7 @@ export async function updateSong(id: string, patch: Partial<SongRecord>) {
       next.decodeStatus, next.decodeMessage ?? null,
       next.titleManual ? 1 : 0, next.artistManual ? 1 : 0, next.keyManual ? 1 : 0,
       next.keyShift ?? 0, next.tempoPercent ?? 100,
+      next.capo ?? 0, next.favorite ? 1 : 0, next.lastPlayedAt ?? null,
       next.decodedAt ?? null, next.size, next.lastModified, next.fileCode, id
     ]
   });
@@ -385,6 +514,7 @@ export async function deleteSong(id: string) {
     d.exec({ sql: 'DELETE FROM chords WHERE songId = ?', bind: [id] });
     d.exec({ sql: 'DELETE FROM tracks WHERE songId = ?', bind: [id] });
     d.exec({ sql: 'DELETE FROM groups WHERE songId = ?', bind: [id] });
+    d.exec({ sql: 'DELETE FROM playlist_songs WHERE songId = ?', bind: [id] });
     d.exec({ sql: 'DELETE FROM songs WHERE id = ?', bind: [id] });
     d.exec('COMMIT');
   } catch (e) {
@@ -402,6 +532,7 @@ export async function clearAllLibrary() {
     d.exec('DELETE FROM chords');
     d.exec('DELETE FROM tracks');
     d.exec('DELETE FROM groups');
+    d.exec('DELETE FROM playlist_songs');
     d.exec('DELETE FROM songs');
     d.exec('DELETE FROM roots');
     d.exec('COMMIT');

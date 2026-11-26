@@ -208,6 +208,7 @@ export async function applyDecodeToSong(existing: SongRecord, decoded: SongRecor
     fileCode: decoded.fileCode || existing.fileCode,
     title: existing.titleManual ? existing.title : (decoded.title || existing.title),
     artist: existing.artistManual ? existing.artist : (decoded.artist || existing.artist),
+    year: decoded.year ?? existing.year,
     key: existing.keyManual ? existing.key : (decoded.key || existing.key)
   };
   await updateSong(existing.id, next);
@@ -257,6 +258,7 @@ export async function exportSongPack(songId: string): Promise<{ saved: boolean; 
     key: song.key,
     keyShift: song.keyShift ?? 0,
     tempoPercent: song.tempoPercent ?? 100,
+    capo: song.capo ?? 0,
     titleManual: song.titleManual,
     artistManual: song.artistManual,
     keyManual: song.keyManual,
@@ -348,6 +350,7 @@ export async function importSongPacks(opts?: {
       const metaPatch: Partial<SongRecord> = {
         keyShift: parsed.prefs.keyShift,
         tempoPercent: parsed.prefs.tempoPercent,
+        capo: parsed.prefs.capo ?? 0,
         title: parsed.prefs.titleManual && parsed.prefs.title ? parsed.prefs.title : title,
         artist: parsed.prefs.artistManual && parsed.prefs.artist != null ? parsed.prefs.artist : artist
       };
