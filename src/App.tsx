@@ -51,6 +51,7 @@ import {
   updateSong
 } from './lib/sqlite';
 import { KaraokeStage } from './components/KaraokeStage';
+import { SongbookOpenButton, SongbookOverlay } from './components/SongbookOverlay';
 import { buildRecommendations, noteSongPlayed, recordPlayPair } from './lib/recommend';
 import type { ChordRecord, GroupMix, LibraryView, Playlist, SongRecord, TrackMix } from './types';
 
@@ -183,6 +184,8 @@ export default function App() {
   const [mixerTab, setMixerTab] = useState<'group' | 'track'>('group');
   const [chordsOpen, setChordsOpen] = useState(false);
   const [capo, setCapo] = useState(0);
+  const [songbookOpen, setSongbookOpen] = useState(false);
+  const [songbookMuted, setSongbookMuted] = useState(false);
   const [loopA, setLoopA] = useState<number | null>(null);
   const [loopB, setLoopB] = useState<number | null>(null);
   const [repeat, setRepeat] = useState(false);
@@ -231,8 +234,6 @@ export default function App() {
   const songPpq = activeSong?.ppq || 480;
   const songTick = activeSong ? secondsToTicks(position, songPpq, activeSong.tempoMap, activeSong.tempo) : 0;
   const chordIdx = activeChords.reduce((found, c, i) => (c.tick <= songTick ? i : found), -1);
-  const currentChord = activeChords[Math.max(0, chordIdx)];
-  const nextChord = activeChords[chordIdx + 1];
   /** Chord shapes shown to the player: transposed key, minus the capo fret. */
   const chordShift = keyShift - capo;
   const originalKey = activeSong && activeSong.key !== '—' ? activeSong.key : null;
@@ -754,14 +755,14 @@ export default function App() {
     return s && s.songId === selectedIdRef.current ? s.buffer : null;
   }
 
-  async function startPlayback() {
+  async function startPlayback(at = position) {
     const midi = sessionMidi();
     if (!midi || !activeSong) { setNotice('ยังโหลดไฟล์เพลงไม่ได้'); return; }
     if (!soundFont) { setNotice('เลือก SoundFont (.sf2 / .sf3) ก่อน แล้วกดเล่นอีกครั้ง'); openFilePicker(sfRef.current); return; }
     try {
       const routed = routeMidi(midi.slice(0), keyShift, drumTrackIndexes(activeTracks));
       routingRef.current = { songId: activeSong.id, trackChannels: routed.trackChannels };
-      await player.loadAndPlay(routed.bytes, soundFont.slice(0), routed.channelCount, routed.drumChannels, position);
+      await player.loadAndPlay(routed.bytes, soundFont.slice(0), routed.channelCount, routed.drumChannels, at);
       if (routed.sharedTracks.length) setNotice(`${routed.sharedTracks.length} แทร็กยังต้องใช้ช่องเสียงร่วมกัน เพราะช่องว่างไม่พอ`);
       player.setTempo(tempo);
       await applyMixerRouting(activeSong.id);
@@ -799,6 +800,23 @@ export default function App() {
     const v = Math.max(0, Math.min(duration, seconds));
     setPosition(v);
     if (loaded) player.seek(v);
+  }
+  function seekPlayAtTick(tick: number) {
+    if (!activeSong) return;
+    const sec = ticksToSeconds(tick, songPpq, activeSong.tempoMap, activeSong.tempo);
+    setPosition(sec);
+    if (loaded && player.isLoaded) {
+      player.seek(sec);
+      player.play();
+      setPlaying(true);
+    } else {
+      void startPlayback(sec);
+    }
+  }
+  function toggleSongbookMute() {
+    const next = !songbookMuted;
+    setSongbookMuted(next);
+    player.setMasterMute(next);
   }
   async function changeKey(delta: number) {
     const next = Math.max(-12, Math.min(12, keyShift + delta));
@@ -1492,18 +1510,27 @@ export default function App() {
         <main className="player">
           <section className="stage-card">
             <div className="stage-top">
-              <div className="chord-now" aria-live="off">
-                <span><small>คอร์ดตอนนี้</small><b>{analyzingChords ? '…' : currentChord ? transposeChord(currentChord.symbol, chordShift) : '–'}</b></span>
-                <ChevronRight size={16} className="chev" />
-                <span className="next"><small>ถัดไป</small><b>{nextChord ? transposeChord(nextChord.symbol, chordShift) : '–'}</b></span>
-                {analyzingChords && <em>กำลังวิเคราะห์คอร์ด…</em>}
-              </div>
               <div className="stage-actions">
-                <span className="stage-meta">{activeSong ? [originalKey ? `คีย์ ${originalKey}` : '', bpm ? `${bpm} BPM` : '', fmt(duration)].filter(Boolean).join(' · ') : ''}</span>
+                <span className="stage-meta">
+                  {activeSong
+                    ? [
+                        originalKey ? `คีย์ ${originalKey}` : '',
+                        bpm ? `${bpm} BPM` : '',
+                        fmt(duration),
+                        analyzingChords ? 'กำลังวิเคราะห์คอร์ด…' : ''
+                      ].filter(Boolean).join(' · ')
+                    : ''}
+                </span>
                 {activeSong && (
-                  <button className={`heart lg${activeSong.favorite ? ' on' : ''}`} aria-label={activeSong.favorite ? 'เอาออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'} aria-pressed={Boolean(activeSong.favorite)} onClick={() => void toggleFavorite(activeSong)}>
-                    <Heart size={19} fill={activeSong.favorite ? 'currentColor' : 'none'} />
-                  </button>
+                  <>
+                    <SongbookOpenButton
+                      disabled={!(lyricEvents.length || activeSong.lyricLines?.length)}
+                      onClick={() => setSongbookOpen(true)}
+                    />
+                    <button className={`heart lg${activeSong.favorite ? ' on' : ''}`} aria-label={activeSong.favorite ? 'เอาออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'} aria-pressed={Boolean(activeSong.favorite)} onClick={() => void toggleFavorite(activeSong)}>
+                      <Heart size={19} fill={activeSong.favorite ? 'currentColor' : 'none'} />
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -1825,6 +1852,29 @@ export default function App() {
             </div>
           </form>
         </div>
+      )}
+      {activeSong && (
+        <SongbookOverlay
+          open={songbookOpen}
+          songId={activeSong.id}
+          title={activeSong.title}
+          artist={activeSong.artist}
+          events={lyricEvents}
+          chords={activeChords}
+          tick={songTick}
+          ppq={songPpq}
+          endTick={secondsToTicks(duration, songPpq, activeSong.tempoMap, activeSong.tempo)}
+          keyShift={chordShift}
+          fallbackLines={activeSong.lyricLines}
+          playing={playing}
+          muted={songbookMuted}
+          groupMute={liveMute}
+          onClose={() => setSongbookOpen(false)}
+          onTogglePlay={playing ? pauseSong : playSong}
+          onToggleMute={toggleSongbookMute}
+          onToggleGroup={toggleLiveMute}
+          onSeekPlay={seekPlayAtTick}
+        />
       )}
       {importing && (() => {
         const total = Math.max(1, importProgress?.total ?? 1);

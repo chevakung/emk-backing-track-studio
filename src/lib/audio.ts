@@ -3,7 +3,9 @@ export class AudioPlayer {
   private context?: AudioContext;
   private synth?: WorkletSynthesizer;
   private sequencer?: Sequencer;
+  private masterGain?: GainNode;
   private ready = false;
+  private masterMuted = false;
 
   async initialize(soundFont?: ArrayBuffer) {
     if (!soundFont) throw new Error('กรุณาเลือกไฟล์ SoundFont (.sf2/.sf3) ก่อนเล่นเพลง');
@@ -14,12 +16,22 @@ export class AudioPlayer {
     this.context = new AudioContext();
     await this.context.audioWorklet.addModule('/vendor/spessasynth_processor.min.js');
     this.synth = new WorkletSynthesizer(this.context);
-    this.synth.connect(this.context.destination);
+    this.masterGain = this.context.createGain();
+    this.masterGain.gain.value = this.masterMuted ? 0 : 1;
+    this.synth.connect(this.masterGain);
+    this.masterGain.connect(this.context.destination);
     await this.synth.isReady;
     await this.synth.soundBankManager.addSoundBank(soundFont.slice(0), 'user-soundfont');
     this.sequencer = new Sequencer(this.synth);
     this.ready = true;
   }
+
+  /** Silence output without pausing transport (highlight can keep moving). */
+  setMasterMute(muted: boolean) {
+    this.masterMuted = muted;
+    if (this.masterGain) this.masterGain.gain.value = muted ? 0 : 1;
+  }
+  get isMasterMuted() { return this.masterMuted; }
 
   private hasSong = false;
   /** Routed MIDI currently loaded — kept so seek/restart can reload cleanly. */
