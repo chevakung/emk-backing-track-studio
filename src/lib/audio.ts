@@ -22,25 +22,51 @@ export class AudioPlayer {
   }
 
   private hasSong = false;
+  /** Routed MIDI currently loaded — kept so seek/restart can reload cleanly. */
+  private songBinary?: ArrayBuffer;
+  private channelCount = 16;
 
   private gains = new Map<number, number>();
   private drumChannels: number[] = [];
   private gainTimers: number[] = [];
 
-  /** Load an already routed/transposed MIDI (see trackRouting.ts) and start playing. */
-  async loadAndPlay(midi: ArrayBuffer, soundFont: ArrayBuffer, channelCount = 16, drumChannels: number[] = []) {
+  /**
+   * Load an already routed/transposed MIDI (see trackRouting.ts) and start playing.
+   * @param startAt Seek here before the first audible tick (avoids a start-of-file blip).
+   * @param autoplay When false, loads paused at startAt.
+   */
+  async loadAndPlay(
+    midi: ArrayBuffer,
+    soundFont: ArrayBuffer,
+    channelCount = 16,
+    drumChannels: number[] = [],
+    startAt = 0,
+    autoplay = true
+  ) {
     await this.initialize(soundFont);
     await this.context?.resume();
     this.resetGains();
+    this.songBinary = midi.slice(0);
+    this.channelCount = channelCount;
     this.drumChannels = drumChannels;
     // Extra MIDI ports need extra synthesizer channels.
     for (let i = this.synth!.midiChannels.length; i < channelCount; i++) this.synth!.addNewChannel();
+    // Kill any hanging voices from the previous song before the new one arms.
+    this.synth!.stopAll(true);
+    // loadNewSongList resets the synth (drum flags → ch10 only, programs → piano).
+    // applyDrums MUST run after that reset and before play(), or the first hits are piano.
+    this.sequencer!.loadNewSongList([{ binary: this.songBinary.slice(0) }]);
     this.applyDrums();
-    this.sequencer!.loadNewSongList([{ binary: midi.slice(0) }]);
+    if (startAt > 0.05) {
+      this.sequencer!.currentTime = startAt;
+      // Seek resets the synth again — restore drum channels before any note sounds.
+      this.applyDrums();
+    }
     this.hasSong = true;
-    this.sequencer!.play();
-    // Channels are confirmed asynchronously by the audio worklet; re-apply the mix once they exist.
-    this.gainTimers = [150, 600, 1500].map((ms) => window.setTimeout(() => this.flushGains(), ms));
+    if (autoplay) this.sequencer!.play();
+    else this.sequencer!.pause();
+    // Worklet may confirm channels slightly later — keep a short restore pass.
+    this.scheduleMixerRestore([0, 50, 200]);
   }
 
   /** Drum pieces split onto ordinary channels still have to play a drum kit. */
@@ -72,6 +98,14 @@ export class AudioPlayer {
     this.applyDrums();
     for (const [channel, gain] of this.gains) this.applyGain(channel, gain);
   }
+  /**
+   * Seek/reset inside SpessaSynth runs a full synth reset (programs → piano, drum flags cleared).
+   * Remapped drum channels and mixer gains must be restored after the worklet applies that reset.
+   */
+  private scheduleMixerRestore(delays = [0, 40, 150, 400]) {
+    this.gainTimers.forEach((id) => window.clearTimeout(id));
+    this.gainTimers = delays.map((ms) => window.setTimeout(() => this.flushGains(), ms));
+  }
   private resetGains() {
     this.gainTimers.forEach((id) => window.clearTimeout(id));
     this.gainTimers = [];
@@ -80,7 +114,26 @@ export class AudioPlayer {
   }
   play() { this.sequencer?.play(); }
   pause() { this.sequencer?.pause(); }
-  seek(seconds: number) { if (this.sequencer) this.sequencer.currentTime = seconds; }
+  seek(seconds: number) {
+    if (!this.sequencer || !this.hasSong) return;
+    const t = Math.max(0, seconds);
+    const wasPlaying = !this.sequencer.paused;
+
+    // Restart: reload the song so initial program changes are applied on the next play ticks.
+    // A bare currentTime = 0 resets to piano and can skip re-sending setup at tick 0.
+    if (t < 0.05 && this.songBinary) {
+      for (let i = this.synth!.midiChannels.length; i < this.channelCount; i++) this.synth!.addNewChannel();
+      this.sequencer.loadNewSongList([{ binary: this.songBinary.slice(0) }]);
+      this.applyDrums();
+      this.scheduleMixerRestore();
+      if (wasPlaying) this.sequencer.play();
+      return;
+    }
+
+    this.sequencer.currentTime = t;
+    // Mid-song seek also resets the synth; restore drum channels + mixer gains after.
+    this.scheduleMixerRestore();
+  }
   setTempo(percent: number) { if (this.sequencer) this.sequencer.playbackRate = percent / 100; }
   get currentTime() { return this.sequencer?.currentTime ?? 0; }
   get duration() { return this.sequencer?.duration ?? 0; }
@@ -89,8 +142,18 @@ export class AudioPlayer {
   /** Pause and rewind — keeps song loaded for resume via play(). */
   stop() {
     this.sequencer?.pause();
-    if (this.sequencer) this.sequencer.currentTime = 0;
-    this.synth?.stopAll(true);
+    if (this.songBinary && this.sequencer) {
+      for (let i = this.synth!.midiChannels.length; i < this.channelCount; i++) this.synth!.addNewChannel();
+      this.sequencer.loadNewSongList([{ binary: this.songBinary.slice(0) }]);
+      this.applyDrums();
+      this.scheduleMixerRestore();
+    } else if (this.sequencer) {
+      this.sequencer.currentTime = 0;
+      this.synth?.stopAll(true);
+      this.scheduleMixerRestore();
+    } else {
+      this.synth?.stopAll(true);
+    }
   }
   /** Unload song from player entirely. */
   clear() {
@@ -103,6 +166,7 @@ export class AudioPlayer {
     }
     if (this.sequencer) this.sequencer.currentTime = 0;
     this.resetGains();
+    this.songBinary = undefined;
     this.hasSong = false;
   }
   destroy() {

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { CSSProperties, ReactNode } from 'react';
 import {
-  ArrowLeft, AudioLines, Check, ChevronDown, ChevronLeft, ChevronRight, CirclePlay, Clock, Disc3, Drum, FastForward, FileUp,
+  ArrowLeft, AudioLines, ChevronDown, ChevronLeft, ChevronRight, CirclePlay, Clock, Disc3, Drum, FastForward, FileUp,
   FolderOpen, Guitar, Heart, Library, ListMusic, ListOrdered, ListPlus, ListX, Menu as MenuIcon, MoreHorizontal, Music2,
   Music4, Package, PackageOpen, Pause, Pencil, Piano, Play, Plus, Repeat, Repeat1, Rewind, Save,
   Search, Settings, SkipBack, SkipForward, SlidersHorizontal, Sparkles, Square, Star, Trash2, Volume2, VolumeX, X
@@ -61,6 +61,26 @@ const uid = () => crypto.randomUUID();
 const SEARCH_LIMIT = 40;
 const SIDE_LIST_LIMIT = 80;
 type QueueEntry = { entryId: string; song: SongRecord };
+type MobileTab = 'play' | 'search' | 'mixer';
+type LiveMuteKey = 'drums' | 'bass' | 'guitar' | 'other';
+type LiveMute = Record<LiveMuteKey, boolean>;
+const LIVE_MUTE_KEY = 'emk-live-mute-v1';
+const DEFAULT_LIVE_MUTE: LiveMute = { drums: false, bass: false, guitar: false, other: false };
+function loadLiveMute(): LiveMute {
+  try {
+    const raw = localStorage.getItem(LIVE_MUTE_KEY);
+    if (!raw) return { ...DEFAULT_LIVE_MUTE };
+    return { ...DEFAULT_LIVE_MUTE, ...JSON.parse(raw) as Partial<LiveMute> };
+  } catch {
+    return { ...DEFAULT_LIVE_MUTE };
+  }
+}
+function liveBucket(family: string): LiveMuteKey {
+  if (family === 'Drums') return 'drums';
+  if (family === 'Bass') return 'bass';
+  if (family === 'Guitar') return 'guitar';
+  return 'other';
+}
 
 const FAMILY_LABEL: Record<string, string> = {
   Guitar: 'กีตาร์', Keys: 'คีย์บอร์ด', Bass: 'เบส', Drums: 'กลอง', Strings: 'เครื่องสาย',
@@ -170,6 +190,10 @@ export default function App() {
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [counts, setCounts] = useState({ all: 0, favorites: 0, recent: 0, playlisted: 0 });
   const [navOpen, setNavOpen] = useState(true);
+  const [mobileTab, setMobileTab] = useState<MobileTab>('play');
+  const [liveMute, setLiveMute] = useState<LiveMute>(() => loadLiveMute());
+  const liveMuteRef = useRef(liveMute);
+  liveMuteRef.current = liveMute;
   const [playlistPicker, setPlaylistPicker] = useState<{ song: SongRecord; member: Set<string> } | null>(null);
   const [nameDialog, setNameDialog] = useState<{ mode: 'create' | 'rename'; id?: string; value: string; addSongId?: string } | null>(null);
   const [chordInput, setChordInput] = useState('');
@@ -710,9 +734,8 @@ export default function App() {
     try {
       const routed = routeMidi(midi.slice(0), keyShift, drumTrackIndexes(activeTracks));
       routingRef.current = { songId: activeSong.id, trackChannels: routed.trackChannels };
-      await player.loadAndPlay(routed.bytes, soundFont.slice(0), routed.channelCount, routed.drumChannels);
+      await player.loadAndPlay(routed.bytes, soundFont.slice(0), routed.channelCount, routed.drumChannels, position);
       if (routed.sharedTracks.length) setNotice(`${routed.sharedTracks.length} แทร็กยังต้องใช้ช่องเสียงร่วมกัน เพราะช่องว่างไม่พอ`);
-      if (position > 0) player.seek(position);
       player.setTempo(tempo);
       await applyMixerRouting(activeSong.id);
       setLoaded(true);
@@ -762,11 +785,10 @@ export default function App() {
       try {
         const routed = routeMidi(midi.slice(0), next, drumTrackIndexes(activeTracks));
         routingRef.current = { songId: activeSong.id, trackChannels: routed.trackChannels };
-        await player.loadAndPlay(routed.bytes, soundFont.slice(0), routed.channelCount, routed.drumChannels);
-        player.seek(at);
+        await player.loadAndPlay(routed.bytes, soundFont.slice(0), routed.channelCount, routed.drumChannels, at, was);
         player.setTempo(tempo);
         await applyMixerRouting(activeSong.id);
-        if (!was) { player.pause(); setPlaying(false); }
+        if (!was) setPlaying(false);
       } catch (e) { setNotice(e instanceof Error ? e.message : 'เปลี่ยนคีย์ไม่สำเร็จ'); }
     }
   }
@@ -817,16 +839,52 @@ export default function App() {
   }
 
   function enqueue(song: SongRecord) {
-    setQueue((rows) => {
-      const last = rows[rows.length - 1];
-      if (last) recordPlayPair(last.song.id, song.id, 1);
-      return [...rows, { entryId: uid(), song }];
-    });
+    const entryId = uid();
+    const prev = queueRef.current;
+    const last = prev[prev.length - 1];
+    if (last) recordPlayPair(last.song.id, song.id, 1);
+    const next = [...prev, { entryId, song }];
+    queueRef.current = next;
+    setQueue(next);
     setNotice(`ใส่คิวแล้ว: ${song.title}`);
+    // First song (or nothing loaded yet) → show it on the play stage immediately.
+    const shouldOpen = prev.length === 0 || !playingEntryIdRef.current;
+    if (shouldOpen) {
+      setPlayingEntryId(entryId);
+      playingEntryIdRef.current = entryId;
+      setMobileTab('play');
+      void selectSong(song);
+    }
     if (viewRef.current.kind === 'all') void refreshRecommendations();
+  }
+
+  function recSongRow(song: SongRecord, key: string) {
+    return (
+      <li key={key} className="side-song">
+        <div className="side-song-main rec-song-info">
+          <span className="song-text">
+            <b>{song.title}</b>
+            <span>{song.artist || song.fileName}</span>
+          </span>
+        </div>
+        <button type="button" className="queue-text-btn" onClick={() => enqueue(song)} title={`ใส่คิว: ${song.title}`}>
+          คิว
+        </button>
+        <button
+          type="button"
+          className={`heart${song.favorite ? ' on' : ''}`}
+          aria-label={song.favorite ? `เอา ${song.title} ออกจากรายการโปรด` : `เพิ่ม ${song.title} ในรายการโปรด`}
+          aria-pressed={Boolean(song.favorite)}
+          onClick={() => void toggleFavorite(song)}
+        >
+          <Heart size={14} fill={song.favorite ? 'currentColor' : 'none'} />
+        </button>
+      </li>
+    );
   }
   function playQueueEntry(entry: QueueEntry) {
     setPlayingEntryId(entry.entryId);
+    setMobileTab('play');
     void selectSong(entry.song);
   }
   function removeQueueEntry(entryId: string) {
@@ -847,18 +905,64 @@ export default function App() {
     if (queueIndex >= 0 && queueIndex < queue.length - 1) playQueueEntry(queue[queueIndex + 1]);
     else if (queueIndex < 0 && queue.length) playQueueEntry(queue[0]);
   }
+  /** Song finished: drop it from the queue, load the next one, wait for the user to press play. */
   playNextInQueueRef.current = () => {
     const q = queueRef.current;
-    const idx = q.findIndex((e) => e.entryId === playingEntryIdRef.current);
-    if (idx >= 0 && idx < q.length - 1) playQueueEntry(q[idx + 1]);
-    else if (idx < 0 && q.length) playQueueEntry(q[0]);
+    const curId = playingEntryIdRef.current;
+    const idx = q.findIndex((e) => e.entryId === curId);
+    const finished = idx >= 0 ? q[idx] : null;
+    const nextEntry = idx >= 0 ? q[idx + 1] : q[0];
+    const remaining = finished ? q.filter((e) => e.entryId !== finished.entryId) : q;
+    setQueue(remaining);
+    queueRef.current = remaining;
+    player.clear();
+    setPlaying(false);
+    setLoaded(false);
+    setPosition(0);
+    if (nextEntry) {
+      setPlayingEntryId(nextEntry.entryId);
+      playingEntryIdRef.current = nextEntry.entryId;
+      void selectSong(nextEntry.song);
+      setNotice(`พร้อมเล่น: ${nextEntry.song.title} — กดเล่นเมื่อพร้อม`);
+      setMobileTab('play');
+    } else {
+      // Queue empty — return to the idle player stage ("ไม่มีเพลงในคิว").
+      setPlayingEntryId(null);
+      playingEntryIdRef.current = null;
+      setSelectedId(null);
+      setActiveSong(null);
+      setTracks([]);
+      setGroups([]);
+      setChords([]);
+      midiSessionRef.current = null;
+      routingRef.current = null;
+      setMobileTab('play');
+    }
   };
+
+  function toggleLiveMute(key: LiveMuteKey) {
+    const next = { ...liveMuteRef.current, [key]: !liveMuteRef.current[key] };
+    liveMuteRef.current = next;
+    setLiveMute(next);
+    try { localStorage.setItem(LIVE_MUTE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+    if (activeSong) void applyMixerRouting(activeSong.id);
+  }
+
+  function goMobileTab(tab: MobileTab) {
+    setMobileTab(tab);
+    if (tab === 'search') setNavOpen(true);
+    if (tab === 'mixer') { setNavOpen(false); setMixerOpen(true); }
+    if (tab === 'play') setNavOpen(false);
+  }
 
   async function toggleFavorite(song: SongRecord) {
     const favorite = !song.favorite;
     await updateSong(song.id, { favorite });
-    setSongs((rows) => rows.map((s) => (s.id === song.id ? { ...s, favorite } : s)));
-    setSideList((rows) => rows.map((s) => (s.id === song.id ? { ...s, favorite } : s)));
+    const patch = (s: SongRecord) => (s.id === song.id ? { ...s, favorite } : s);
+    setSongs((rows) => rows.map(patch));
+    setSideList((rows) => rows.map(patch));
+    setRecsUpNext((rows) => rows.map(patch));
+    setRecsForYou((rows) => rows.map(patch));
     setQueue((rows) => rows.map((e) => (e.song.id === song.id ? { ...e, song: { ...e.song, favorite } } : e)));
     setActiveSong((s) => (s && s.id === song.id ? { ...s, favorite } : s));
     await refreshLibrary();
@@ -942,9 +1046,11 @@ export default function App() {
     const soloActive = trackRows.some((t) => t.solo) || groupRows.some((g) => g.solo);
     const routing = routingRef.current?.songId === songId ? routingRef.current.trackChannels : null;
     const channelGain = new Map<number, number>();
+    const live = liveMuteRef.current;
     for (const track of trackRows) {
       const group = groupOf(track, groupRows);
-      const audible = !track.muted && !group?.muted && (!soloActive || track.solo || Boolean(group?.solo));
+      const liveOff = live[liveBucket(track.family)];
+      const audible = !liveOff && !track.muted && !group?.muted && (!soloActive || track.solo || Boolean(group?.solo));
       const gain = audible ? relativeGain(track.volume, track.baseVolume) * (group ? relativeGain(group.volume, group.baseVolume) : 1) : 0;
       const channel = routing?.get(track.drumCategory ? `drum:${track.drumCategory}` : String(track.trackIndex));
       if (channel === undefined) continue;
@@ -1082,10 +1188,30 @@ export default function App() {
     return <div className="app"><div className="welcome" style={{ margin: 'auto' }}><p className="muted">กำลังเปิดคลังเพลง…</p></div></div>;
   }
 
+  const quickMuteBtn = (key: LiveMuteKey, label: string, icon: ReactNode) => (
+    <button
+      type="button"
+      className={`quick-mute${liveMute[key] ? ' off' : ''}`}
+      aria-pressed={liveMute[key]}
+      title={liveMute[key] ? `เปิด${label} (ล็อกทุกเพลง)` : `ปิด${label} (ล็อกทุกเพลง)`}
+      onClick={() => toggleLiveMute(key)}
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+
   return (
-    <div className="app">
+    <div className={`app mobile-${mobileTab}`}>
       <header className="topbar" {...(importing ? ({ inert: '' } as object) : {})}>
-        <button className="icon-btn on-dark" aria-label={navOpen ? 'ซ่อนเมนูคลังเพลง' : 'แสดงเมนูคลังเพลง'} aria-expanded={navOpen} onClick={(e) => { e.stopPropagation(); setNavOpen((v) => !v); }}>
+        <button className="icon-btn on-dark" aria-label={mobileTab === 'search' ? 'กลับไปเล่นเพลง' : 'ค้นหาเพลง'} aria-expanded={mobileTab === 'search' || navOpen} onClick={(e) => {
+          e.stopPropagation();
+          if (typeof window !== 'undefined' && window.matchMedia('(max-width: 900px)').matches) {
+            goMobileTab(mobileTab === 'search' ? 'play' : 'search');
+          } else {
+            setNavOpen((v) => !v);
+          }
+        }}>
           <MenuIcon size={22} />
         </button>
         <div className="brand">
@@ -1223,46 +1349,41 @@ export default function App() {
                       <p>นำเข้าไฟล์ EMK ด้านล่าง</p>
                     </div>
                   ) : view.kind === 'all' ? (
-                    <>
-                      {queue.length === 0 ? (
-                        <div className="side-empty">
-                          <b>คิวยังว่าง</b>
-                          <p>ค้นหาด้านบน แล้วคลิกเพลงเพื่อใส่คิว — คลิกชื่อในคิวเพื่อเล่น</p>
-                        </div>
-                      ) : (
-                        <ul className="side-songs queue-list">
-                          {queue.map((entry, i) => {
-                            const song = entry.song;
-                            const current = entry.entryId === playingEntryId;
-                            return (
-                              <li key={entry.entryId} className={`side-song${current ? ' selected' : ''}`}>
-                                <span className="queue-num">{i + 1}</span>
-                                <button type="button" className="side-song-main" onClick={() => playQueueEntry(entry)}>
-                                  <span className="song-text">
-                                    <b>{song.title}</b>
-                                    <span>{song.artist || song.fileName}</span>
-                                  </span>
-                                </button>
-                                <button type="button" className="mini" aria-label={`เอาออกจากคิว`} onClick={() => removeQueueEntry(entry.entryId)}><X size={13} /></button>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      )}
+                    <div className="side-all">
+                      <div className="side-queue">
+                        {queue.length === 0 ? (
+                          <div className="side-empty">
+                            <b>คิวยังว่าง</b>
+                            <p>กดปุ่ม «คิว» ที่เพลงด้านล่าง หรือค้นหาด้านบน — เพลงจะขึ้นหน้าเล่นให้อัตโนมัติ</p>
+                          </div>
+                        ) : (
+                          <ul className="side-songs queue-list">
+                            {queue.map((entry, i) => {
+                              const song = entry.song;
+                              const current = entry.entryId === playingEntryId;
+                              return (
+                                <li key={entry.entryId} className={`side-song${current ? ' selected' : ''}`}>
+                                  <span className="queue-num">{i + 1}</span>
+                                  <button type="button" className="side-song-main" onClick={() => playQueueEntry(entry)}>
+                                    <span className="song-text">
+                                      <b>{song.title}</b>
+                                      <span>{song.artist || song.fileName}</span>
+                                    </span>
+                                  </button>
+                                  <button type="button" className="mini" aria-label={`เอาออกจากคิว`} onClick={() => removeQueueEntry(entry.entryId)}><X size={13} /></button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+                      </div>
                       {(recsUpNext.length > 0 || recsForYou.length > 0) && (
                         <div className="side-recs">
                           {recsUpNext.length > 0 && (
                             <>
                               <div className="side-recs-head">มักเล่นต่อจากนี้</div>
                               <ul className="side-songs">
-                                {recsUpNext.map((song) => (
-                                  <li key={`up-${song.id}`} className="side-song">
-                                    <button type="button" className="side-song-main" onClick={() => enqueue(song)} title="ใส่คิว">
-                                      <span className="song-text"><b>{song.title}</b><span>{song.artist || song.fileName}</span></span>
-                                      <ListPlus size={14} className="hit-add" />
-                                    </button>
-                                  </li>
-                                ))}
+                                {recsUpNext.map((song) => recSongRow(song, `up-${song.id}`))}
                               </ul>
                             </>
                           )}
@@ -1270,20 +1391,13 @@ export default function App() {
                             <>
                               <div className="side-recs-head">เพลงที่คุณอาจชอบ</div>
                               <ul className="side-songs">
-                                {recsForYou.map((song) => (
-                                  <li key={`fy-${song.id}`} className="side-song">
-                                    <button type="button" className="side-song-main" onClick={() => enqueue(song)} title="ใส่คิว">
-                                      <span className="song-text"><b>{song.title}</b><span>{song.artist || song.fileName}</span></span>
-                                      <ListPlus size={14} className="hit-add" />
-                                    </button>
-                                  </li>
-                                ))}
+                                {recsForYou.map((song) => recSongRow(song, `fy-${song.id}`))}
                               </ul>
                             </>
                           )}
                         </div>
                       )}
-                    </>
+                    </div>
                   ) : (view.kind === 'playlists' || view.kind === 'playlist') && !playlistBrowse && view.kind !== 'playlist' ? (
                     <ul className="side-playlists">
                       {playlists.map((pl) => (
@@ -1349,106 +1463,117 @@ export default function App() {
         )}
 
         <main className="player">
-          {!activeSong ? (
-            <section className="welcome">
-              <h1>พร้อมซ้อมกีตาร์หรือยัง</h1>
-              <p>ค้นหาทางซ้าย ใส่คิวด้านล่าง แล้วคลิกชื่อในคิวเมื่อพร้อมซ้อม</p>
-              <ol className="checklist">
-                <li className={libraryCount ? 'done' : ''}><span>{libraryCount ? <Check size={15} /> : 1}</span> ผูกโฟลเดอร์หรือเลือกไฟล์ .emk</li>
-                <li className={soundFont ? 'done' : ''}><span>{soundFont ? <Check size={15} /> : 2}</span> เลือก SoundFont ให้ตรงกับเครื่องที่ใช้ซ้อม</li>
-                <li className={queue.length ? 'done' : ''}><span>{queue.length ? <Check size={15} /> : 3}</span> ค้นหา ใส่คิวทางซ้าย แล้วคลิกชื่อในคิวเพื่อเล่น</li>
-              </ol>
-              <div className="welcome-actions">
-                <button type="button" className={`btn${sfMissing ? ' primary' : ''}`} onClick={() => openFilePicker(sfRef.current)}><Disc3 size={16} /> {sfMissing ? 'เลือก SoundFont' : `SoundFont: ${soundFontName}`}</button>
-                {!navOpen && <button type="button" className="btn" onClick={() => setNavOpen(true)}><Library size={16} /> เปิดคลังเพลง</button>}
+          <section className="stage-card">
+            <div className="stage-top">
+              <div className="chord-now" aria-live="off">
+                <span><small>คอร์ดตอนนี้</small><b>{analyzingChords ? '…' : currentChord ? transposeChord(currentChord.symbol, chordShift) : '–'}</b></span>
+                <ChevronRight size={16} className="chev" />
+                <span className="next"><small>ถัดไป</small><b>{nextChord ? transposeChord(nextChord.symbol, chordShift) : '–'}</b></span>
+                {analyzingChords && <em>กำลังวิเคราะห์คอร์ด…</em>}
               </div>
-              {!fsOk && <p className="note">เบราว์เซอร์นี้ยังไม่รองรับการผูกโฟลเดอร์ แนะนำ Chrome หรือ Edge</p>}
-            </section>
-          ) : (
+              <div className="stage-actions">
+                <span className="stage-meta">{activeSong ? [originalKey ? `คีย์ ${originalKey}` : '', bpm ? `${bpm} BPM` : '', fmt(duration)].filter(Boolean).join(' · ') : ''}</span>
+                {activeSong && (
+                  <button className={`heart lg${activeSong.favorite ? ' on' : ''}`} aria-label={activeSong.favorite ? 'เอาออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'} aria-pressed={Boolean(activeSong.favorite)} onClick={() => void toggleFavorite(activeSong)}>
+                    <Heart size={19} fill={activeSong.favorite ? 'currentColor' : 'none'} />
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="stage">
+              <button className="stage-nav" aria-label="บรรทัดก่อนหน้า" title="ไปบรรทัดเนื้อร้องก่อนหน้า" disabled={!lineStarts.length} onClick={() => jumpLine(-1)}><ChevronLeft size={26} /></button>
+              <div className="stage-lyrics">
+                {sfMissing ? (
+                  <div className="stage-empty stage-empty-cta">
+                    <p>ยังไม่ได้เลือก SoundFont</p>
+                    <p className="muted">เลือกไฟล์ .sf2 / .sf3 ก่อน จึงจะมีเสียงตอนเล่น</p>
+                    <button type="button" className="btn primary" onClick={() => openFilePicker(sfRef.current)}><Disc3 size={16} /> เลือก SoundFont</button>
+                  </div>
+                ) : !activeSong ? (
+                  <div className="stage-empty">ไม่มีเพลงในคิว</div>
+                ) : lyricEvents.length || activeSong.lyricLines?.length ? (
+                  <KaraokeStage events={lyricEvents} chords={activeChords} tick={songTick} ppq={songPpq} endTick={secondsToTicks(duration, songPpq, activeSong.tempoMap, activeSong.tempo)} keyShift={chordShift} fallbackLines={activeSong.lyricLines} />
+                ) : (
+                  <div className="stage-empty">{activeSong.decodeStatus === 'pending' ? 'กำลังรอถอดรหัส…' : 'ไฟล์นี้ไม่มีเนื้อเพลง'}</div>
+                )}
+              </div>
+              <button className="stage-nav" aria-label="บรรทัดถัดไป" title="ไปบรรทัดเนื้อร้องถัดไป" disabled={!lineStarts.length} onClick={() => jumpLine(1)}><ChevronRight size={26} /></button>
+            </div>
+          </section>
+
+          <section className="transport-card">
+            <div className="scrub">
+              <span>{fmt(position)}</span>
+              <div className="scrub-track">
+                {loopA != null && loopB != null && loopB > loopA && <i className="loop-range" style={{ left: loopPct(loopA), width: `calc(${loopPct(loopB)} - ${loopPct(loopA)})` }} />}
+                <input className="slider progress" type="range" min="0" max={Math.max(duration, 1)} step="0.1" aria-label="ตำแหน่งในเพลง"
+                  value={Math.min(position, duration || 0)}
+                  style={{ '--fill': `${duration ? (position / duration) * 100 : 0}%` } as CSSProperties}
+                  onChange={(e) => seekTo(Number(e.target.value))} />
+                {loopA != null && <i className="loop-mark a" style={{ left: loopPct(loopA) }} title={`จุด A ${fmt(loopA)}`}>A</i>}
+                {loopB != null && <i className="loop-mark b" style={{ left: loopPct(loopB) }} title={`จุด B ${fmt(loopB)}`}>B</i>}
+              </div>
+              <span>{fmt(duration)}</span>
+            </div>
+            <div className="transport-row">
+              <div className="tools-left">
+                <button className={`tool-btn${loopA != null ? ' on' : ''}`} onClick={cycleLoop} aria-pressed={loopA != null && loopB != null}
+                  title={loopA == null ? 'ตั้งจุด A' : loopB == null ? `จุด A ${fmt(loopA)} · กดเพื่อตั้งจุด B` : `วน ${fmt(loopA)} – ${fmt(loopB)} · กดเพื่อยกเลิก`}>
+                  {loopA == null ? 'A-B' : loopB == null ? 'A → ?' : `${fmt(loopA)}–${fmt(loopB)}`}
+                </button>
+                <button className={`tool-btn icon${repeat ? ' on' : ''}`} onClick={() => setRepeat((v) => !v)} aria-pressed={repeat} aria-label="เล่นซ้ำทั้งเพลง" title={repeat ? 'เล่นซ้ำ: เปิด' : 'เล่นซ้ำ: ปิด'}>
+                  {repeat ? <Repeat1 size={19} /> : <Repeat size={19} />}
+                </button>
+              </div>
+              <div className="buttons">
+                <button className="round ghost" title="ย้อนกลับ 10 วินาที" aria-label="ย้อนกลับ 10 วินาที" onClick={() => seekTo(position - 10)}><Rewind size={19} /></button>
+                <button className="round" title="กลับต้นเพลง / เพลงก่อนหน้า" aria-label="กลับต้นเพลง หรือเพลงก่อนหน้า" onClick={prevSong}><SkipBack size={20} /></button>
+                <button className="play" title={playing ? 'พัก (เว้นวรรค)' : 'เล่น (เว้นวรรค)'} aria-label={playing ? 'พัก' : 'เล่น'} onClick={playing ? pauseSong : playSong}>
+                  {playing ? <Pause size={26} fill="currentColor" /> : <Play size={26} fill="currentColor" />}
+                </button>
+                <button className="round" title="หยุดและล้างออกจากเครื่องเล่น" aria-label="หยุด" onClick={stopSong} disabled={!loaded}><Square size={17} fill="currentColor" /></button>
+                <button className="round" title="เพลงถัดไปในคิว" aria-label="เพลงถัดไป" onClick={nextSong} disabled={queueIndex >= 0 ? queueIndex >= queue.length - 1 : queue.length === 0}><SkipForward size={20} /></button>
+                <button className="round ghost" title="ข้ามไป 10 วินาที" aria-label="ข้ามไป 10 วินาที" onClick={() => seekTo(position + 10)}><FastForward size={19} /></button>
+              </div>
+              <div className="pills">
+                <div className="pill" role="group" aria-label="เปลี่ยนคีย์">
+                  <span>คีย์</span>
+                  <button onClick={() => void changeKey(-1)} aria-label="ลดคีย์ครึ่งเสียง">−</button>
+                  <b title={`ขยับ ${signed(keyShift)} เสียงครึ่งเสียง`}>{currentKey ?? signed(keyShift)}{currentKey && keyShift !== 0 && <small>{signed(keyShift)}</small>}</b>
+                  <button onClick={() => void changeKey(1)} aria-label="เพิ่มคีย์ครึ่งเสียง">+</button>
+                </div>
+                <div className="pill" role="group" aria-label="คาโป้">
+                  <span>Capo</span>
+                  <button onClick={() => changeCapo(-1)} aria-label="ลดคาโป้" disabled={capo <= 0}>−</button>
+                  <b title="คอร์ดที่แสดงจะเป็นรูปคอร์ดเมื่อคาโป้ที่เฟรตนี้ เสียงไม่เปลี่ยน">{capo}</b>
+                  <button onClick={() => changeCapo(1)} aria-label="เพิ่มคาโป้" disabled={capo >= 11}>+</button>
+                </div>
+                <div className="pill" role="group" aria-label="ปรับความเร็ว">
+                  <span>ความเร็ว</span>
+                  <button onClick={() => changeTempo(-5)} aria-label="ช้าลง">−</button>
+                  <b>{tempo}%</b>
+                  <button onClick={() => changeTempo(5)} aria-label="เร็วขึ้น">+</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="quick-mixer" aria-label="ควิกมิกเซอร์ สำหรับเล่นสด">
+            <div className="quick-mixer-head">
+              <SlidersHorizontal size={16} />
+              <b>ควิกมิกเซอร์</b>
+              <span>ล็อกทุกเพลง · ไม่บันทึกแทร็กต่อเพลง</span>
+            </div>
+            <div className="quick-mute-row">
+              {quickMuteBtn('drums', 'กลอง', <Drum size={18} />)}
+              {quickMuteBtn('bass', 'เบส', <Guitar size={18} />)}
+              {quickMuteBtn('guitar', 'กีตาร์', <Guitar size={18} />)}
+              {quickMuteBtn('other', 'อื่น ๆ', <Music4 size={18} />)}
+            </div>
+          </section>
+
+          {activeSong && (
             <>
-              <section className="stage-card">
-                <div className="stage-top">
-                  <div className="chord-now" aria-live="off">
-                    <span><small>คอร์ดตอนนี้</small><b>{analyzingChords ? '…' : currentChord ? transposeChord(currentChord.symbol, chordShift) : '–'}</b></span>
-                    <ChevronRight size={16} className="chev" />
-                    <span className="next"><small>ถัดไป</small><b>{nextChord ? transposeChord(nextChord.symbol, chordShift) : '–'}</b></span>
-                    {analyzingChords && <em>กำลังวิเคราะห์คอร์ด…</em>}
-                  </div>
-                  <div className="stage-actions">
-                    <span className="stage-meta">{[originalKey ? `คีย์ ${originalKey}` : '', bpm ? `${bpm} BPM` : '', fmt(duration)].filter(Boolean).join(' · ')}</span>
-                    <button className={`heart lg${activeSong.favorite ? ' on' : ''}`} aria-label={activeSong.favorite ? 'เอาออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'} aria-pressed={Boolean(activeSong.favorite)} onClick={() => void toggleFavorite(activeSong)}>
-                      <Heart size={19} fill={activeSong.favorite ? 'currentColor' : 'none'} />
-                    </button>
-                  </div>
-                </div>
-                <div className="stage">
-                  <button className="stage-nav" aria-label="บรรทัดก่อนหน้า" title="ไปบรรทัดเนื้อร้องก่อนหน้า" disabled={!lineStarts.length} onClick={() => jumpLine(-1)}><ChevronLeft size={26} /></button>
-                  <div className="stage-lyrics">
-                    {lyricEvents.length || activeSong.lyricLines?.length
-                      ? <KaraokeStage events={lyricEvents} chords={activeChords} tick={songTick} ppq={songPpq} endTick={secondsToTicks(duration, songPpq, activeSong.tempoMap, activeSong.tempo)} keyShift={chordShift} fallbackLines={activeSong.lyricLines} />
-                      : <div className="stage-empty">{activeSong.decodeStatus === 'pending' ? 'กำลังรอถอดรหัส…' : 'ไฟล์นี้ไม่มีเนื้อเพลง'}</div>}
-                  </div>
-                  <button className="stage-nav" aria-label="บรรทัดถัดไป" title="ไปบรรทัดเนื้อร้องถัดไป" disabled={!lineStarts.length} onClick={() => jumpLine(1)}><ChevronRight size={26} /></button>
-                </div>
-              </section>
-
-              <section className="transport-card">
-                <div className="scrub">
-                  <span>{fmt(position)}</span>
-                  <div className="scrub-track">
-                    {loopA != null && loopB != null && loopB > loopA && <i className="loop-range" style={{ left: loopPct(loopA), width: `calc(${loopPct(loopB)} - ${loopPct(loopA)})` }} />}
-                    <input className="slider progress" type="range" min="0" max={Math.max(duration, 1)} step="0.1" aria-label="ตำแหน่งในเพลง"
-                      value={Math.min(position, duration || 0)}
-                      style={{ '--fill': `${duration ? (position / duration) * 100 : 0}%` } as CSSProperties}
-                      onChange={(e) => seekTo(Number(e.target.value))} />
-                    {loopA != null && <i className="loop-mark a" style={{ left: loopPct(loopA) }} title={`จุด A ${fmt(loopA)}`}>A</i>}
-                    {loopB != null && <i className="loop-mark b" style={{ left: loopPct(loopB) }} title={`จุด B ${fmt(loopB)}`}>B</i>}
-                  </div>
-                  <span>{fmt(duration)}</span>
-                </div>
-                <div className="transport-row">
-                  <div className="tools-left">
-                    <button className={`tool-btn${loopA != null ? ' on' : ''}`} onClick={cycleLoop} aria-pressed={loopA != null && loopB != null}
-                      title={loopA == null ? 'ตั้งจุด A' : loopB == null ? `จุด A ${fmt(loopA)} · กดเพื่อตั้งจุด B` : `วน ${fmt(loopA)} – ${fmt(loopB)} · กดเพื่อยกเลิก`}>
-                      {loopA == null ? 'A-B' : loopB == null ? 'A → ?' : `${fmt(loopA)}–${fmt(loopB)}`}
-                    </button>
-                    <button className={`tool-btn icon${repeat ? ' on' : ''}`} onClick={() => setRepeat((v) => !v)} aria-pressed={repeat} aria-label="เล่นซ้ำทั้งเพลง" title={repeat ? 'เล่นซ้ำ: เปิด' : 'เล่นซ้ำ: ปิด'}>
-                      {repeat ? <Repeat1 size={19} /> : <Repeat size={19} />}
-                    </button>
-                  </div>
-                  <div className="buttons">
-                    <button className="round ghost" title="ย้อนกลับ 10 วินาที" aria-label="ย้อนกลับ 10 วินาที" onClick={() => seekTo(position - 10)}><Rewind size={19} /></button>
-                    <button className="round" title="กลับต้นเพลง / เพลงก่อนหน้า" aria-label="กลับต้นเพลง หรือเพลงก่อนหน้า" onClick={prevSong}><SkipBack size={20} /></button>
-                    <button className="play" title={playing ? 'พัก (เว้นวรรค)' : 'เล่น (เว้นวรรค)'} aria-label={playing ? 'พัก' : 'เล่น'} onClick={playing ? pauseSong : playSong}>
-                      {playing ? <Pause size={26} fill="currentColor" /> : <Play size={26} fill="currentColor" />}
-                    </button>
-                    <button className="round" title="หยุดและล้างออกจากเครื่องเล่น" aria-label="หยุด" onClick={stopSong} disabled={!loaded}><Square size={17} fill="currentColor" /></button>
-                    <button className="round" title="เพลงถัดไปในคิว" aria-label="เพลงถัดไป" onClick={nextSong} disabled={queueIndex >= 0 ? queueIndex >= queue.length - 1 : queue.length === 0}><SkipForward size={20} /></button>
-                    <button className="round ghost" title="ข้ามไป 10 วินาที" aria-label="ข้ามไป 10 วินาที" onClick={() => seekTo(position + 10)}><FastForward size={19} /></button>
-                  </div>
-                  <div className="pills">
-                    <div className="pill" role="group" aria-label="เปลี่ยนคีย์">
-                      <span>คีย์</span>
-                      <button onClick={() => void changeKey(-1)} aria-label="ลดคีย์ครึ่งเสียง">−</button>
-                      <b title={`ขยับ ${signed(keyShift)} เสียงครึ่งเสียง`}>{currentKey ?? signed(keyShift)}{currentKey && keyShift !== 0 && <small>{signed(keyShift)}</small>}</b>
-                      <button onClick={() => void changeKey(1)} aria-label="เพิ่มคีย์ครึ่งเสียง">+</button>
-                    </div>
-                    <div className="pill" role="group" aria-label="คาโป้">
-                      <span>Capo</span>
-                      <button onClick={() => changeCapo(-1)} aria-label="ลดคาโป้" disabled={capo <= 0}>−</button>
-                      <b title="คอร์ดที่แสดงจะเป็นรูปคอร์ดเมื่อคาโป้ที่เฟรตนี้ เสียงไม่เปลี่ยน">{capo}</b>
-                      <button onClick={() => changeCapo(1)} aria-label="เพิ่มคาโป้" disabled={capo >= 11}>+</button>
-                    </div>
-                    <div className="pill" role="group" aria-label="ปรับความเร็ว">
-                      <span>ความเร็ว</span>
-                      <button onClick={() => changeTempo(-5)} aria-label="ช้าลง">−</button>
-                      <b>{tempo}%</b>
-                      <button onClick={() => changeTempo(5)} aria-label="เร็วขึ้น">+</button>
-                    </div>
-                  </div>
-                </div>
-              </section>
-
               <section className="card mixer-card">
                 <div className="card-head-row">
                   <button className="card-head" onClick={() => setMixerOpen((v) => !v)} aria-expanded={mixerOpen}>
@@ -1552,6 +1677,18 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <nav className="mobile-tab-bar" aria-label="เมนูมือถือ">
+        <button type="button" className={mobileTab === 'play' ? 'on' : ''} aria-current={mobileTab === 'play' ? 'page' : undefined} onClick={() => goMobileTab('play')}>
+          <CirclePlay size={22} /><span>เล่นเพลง</span>
+        </button>
+        <button type="button" className={mobileTab === 'search' ? 'on' : ''} aria-current={mobileTab === 'search' ? 'page' : undefined} onClick={() => goMobileTab('search')}>
+          <Search size={22} /><span>ค้นหาเพลง</span>
+        </button>
+        <button type="button" className={mobileTab === 'mixer' ? 'on' : ''} aria-current={mobileTab === 'mixer' ? 'page' : undefined} onClick={() => goMobileTab('mixer')}>
+          <SlidersHorizontal size={22} /><span>มิกเซอร์</span>
+        </button>
+      </nav>
 
       {menuPos && (menuSong || menuPlaylist) && createPortal(
         <div className="popover right popover-fixed" role="menu" style={{ top: menuPos.top, bottom: menuPos.bottom, right: menuPos.right }} onClick={(e) => e.stopPropagation()}>
