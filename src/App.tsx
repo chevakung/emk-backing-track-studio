@@ -463,7 +463,11 @@ export default function App() {
       });
       if (runId !== importRunRef.current) return;
       await refreshLibrary();
-      setNotice(`เพิ่มจากโฟลเดอร์ “${result.root.name}” · สแกน ${result.scanned} · ใหม่ ${result.added} (ข้ามซ้ำ)`);
+      if (result.added > 0) {
+        setNotice(`เพิ่มจากโฟลเดอร์ “${result.root.name}” · สแกน ${result.scanned} · ใหม่ ${result.added}`);
+      } else {
+        setNotice(`โฟลเดอร์ “${result.root.name}” · สแกน ${result.scanned} · ไม่มีไฟล์ใหม่ (ข้ามซ้ำ)`);
+      }
     } catch (err) {
       if ((err as Error)?.message === 'cancelled') return;
       setNotice(err instanceof Error ? err.message : 'ผูกโฟลเดอร์ไม่สำเร็จ');
@@ -560,44 +564,67 @@ export default function App() {
     }
   }
 
-  /** Fill titles for songs that were scanned as filenames only (large existing libraries). */
-  async function startEnrichTitles() {
+  /**
+   * Fill titles for songs imported as filenames only.
+   * quiet: run after a fast import without blocking the whole UI behind the overlay.
+   */
+  async function startEnrichTitles(opts?: { quiet?: boolean }) {
+    if (importingRef.current && !opts?.quiet) return;
+    // Quiet enrich can overlap UI use; still bail if a blocking import is mid-flight.
+    if (importingRef.current && opts?.quiet) {
+      // Wait until the import overlay clears, then continue.
+      await new Promise<void>((resolve) => {
+        const t = window.setInterval(() => {
+          if (!importingRef.current) { window.clearInterval(t); resolve(); }
+        }, 80);
+      });
+    }
     if (importingRef.current) return;
     cancelSignal.current = { cancelled: false };
     importingRef.current = true;
     const runId = ++importRunRef.current;
+    const quiet = Boolean(opts?.quiet);
     setMenu(null);
-    setImporting(true);
-    setImportProgress({ done: 0, total: 1, name: 'กำลังอ่านชื่อเพลงจากไฟล์…', scanning: true });
+    if (!quiet) {
+      setImporting(true);
+      setImportProgress({ done: 0, total: 1, name: 'กำลังอ่านชื่อเพลงจากไฟล์…', scanning: true });
+    }
     let total = 0;
     try {
       for (;;) {
         if (cancelSignal.current.cancelled || runId !== importRunRef.current) break;
         const n = await enrichPendingTitles({
           signal: cancelSignal.current,
-          limit: 40,
+          limit: quiet ? 24 : 40,
           onProgress: (p) => {
             if (runId !== importRunRef.current) return;
-            setImportProgress({
-              done: total + p.done,
-              total: Math.max(total + 40, 1),
-              name: `อ่านชื่อเพลง · ${p.name}`,
-              scanning: true
-            });
+            if (!quiet) {
+              setImportProgress({
+                done: total + p.done,
+                total: Math.max(total + 40, 1),
+                name: `อ่านชื่อเพลง · ${p.name}`,
+                scanning: true
+              });
+            } else if (p.done % 6 === 0) {
+              setNotice(`กำลังอ่านชื่อเพลง… ${total + p.done}`);
+            }
           }
         });
         total += n;
         if (n === 0) break;
         await refreshLibrary();
       }
-      setNotice(total ? `อัปเดตชื่อเพลงแล้ว ${total} รายการ` : 'ไม่มีรายการที่ต้องอ่านชื่อเพิ่ม');
+      if (total) setNotice(`อัปเดตชื่อเพลงแล้ว ${total} รายการ`);
+      else if (!quiet) setNotice('ไม่มีรายการที่ต้องอ่านชื่อเพิ่ม');
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'อ่านชื่อเพลงไม่สำเร็จ');
     } finally {
       if (runId === importRunRef.current) {
         importingRef.current = false;
-        setImporting(false);
-        setImportProgress(null);
+        if (!quiet) {
+          setImporting(false);
+          setImportProgress(null);
+        }
       }
     }
   }

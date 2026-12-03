@@ -35,7 +35,7 @@ ul, ol { list-style: none; }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 
 /* ---------- app frame ---------- */
-.app { min-height: 100vh; display: flex; flex-direction: column; }
+.app { min-height: 100vh; display: flex; flex-direction: column; scrollbar-gutter: stable; }
 .topbar {
   position: sticky; top: 0; z-index: 20; height: 68px; padding: 0 20px;
   display: flex; align-items: center; gap: 14px; color: #fff;
@@ -263,25 +263,55 @@ ul, ol { list-style: none; }
 .stage-actions { display: flex; align-items: center; gap: 12px; }
 .stage-meta { font-size: 13px; color: var(--muted); }
 .stage { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px; }
-.stage-lyrics { container-type: inline-size; min-width: 0; padding: 4px 0; }
+.stage-lyrics {
+  /* Font size from viewport width — stable even if a scrollbar appears. */
+  --kf: clamp(20px, 4.6vw, 40px);
+  --k-row-h: calc(var(--kf) * 3.55);
+  --k-gap: 10px;
+  container-type: inline-size; min-width: 0; padding: 4px 0;
+  /* Lock the two-line stage so swapping lines never resizes the page. */
+  height: calc(var(--k-row-h) * 2 + var(--k-gap));
+  min-height: calc(var(--k-row-h) * 2 + var(--k-gap));
+  max-height: calc(var(--k-row-h) * 2 + var(--k-gap));
+  overflow: hidden;
+}
 .stage-nav { width: 46px; height: 46px; border: 0; border-radius: 50%; background: none; color: #9aa7c2; display: grid; place-items: center; }
 .stage-nav:hover:not(:disabled) { background: var(--raised); color: var(--accent); }
-.stage-empty { padding: 44px 8px; text-align: center; color: var(--muted); font-size: 18px; font-weight: 600; }
+.stage-empty {
+  height: 100%; min-height: 0; box-sizing: border-box;
+  display: grid; place-items: center; padding: 12px 8px;
+  text-align: center; color: var(--muted); font-size: 18px; font-weight: 600;
+}
 .stage-empty-cta { display: grid; gap: 10px; justify-items: center; }
 .stage-empty-cta p { margin: 0; font-weight: 600; color: var(--ink); }
 .stage-empty-cta .muted { font-size: 14px; font-weight: 500; color: var(--muted); }
 .stage-empty-cta .btn { margin-top: 6px; }
 
 /* two karaoke rows, chords pinned above the syllable they land on */
-.karaoke { --kf: clamp(22px, 5.2cqw, 46px); display: flex; flex-direction: column; gap: 12px; font-family: 'IBM Plex Sans Thai', sans-serif; }
-.k-row { position: relative; min-height: calc(var(--kf) * 3.55); padding: 10px 20px 12px 30px; border-radius: 18px; border: 1px solid transparent; display: flex; align-items: flex-end; justify-content: center; text-align: center; transition: background .2s, border-color .2s; }
+.karaoke {
+  --kf: inherit;
+  height: 100%;
+  display: grid;
+  grid-template-rows: var(--k-row-h) var(--k-row-h);
+  gap: var(--k-gap);
+  font-family: 'IBM Plex Sans Thai', sans-serif;
+}
+.k-row {
+  position: relative; box-sizing: border-box; height: 100%; min-height: 0; overflow: hidden;
+  padding: 8px 16px 10px 28px; border-radius: 18px; border: 1px solid transparent;
+  display: flex; align-items: flex-end; justify-content: center; text-align: center;
+  transition: background .2s, border-color .2s;
+}
 .k-row.singing { background: var(--hl); }
 .k-row.waiting { opacity: 1; }
-.k-marker { position: absolute; left: 12px; bottom: calc(var(--kf) * .55); font-size: 12px; color: var(--accent); }
+.k-marker { position: absolute; left: 10px; bottom: calc(var(--kf) * .5); font-size: 12px; color: var(--accent); }
 /* Extra headroom so chord labels clear Thai vowels/tone marks above the base glyph. */
-.k-line { font-size: var(--kf); font-weight: 700; line-height: 1.7; padding-top: 1.7em; }
+.k-line {
+  font-size: var(--kf); font-weight: 700; line-height: 1.55; padding-top: 1.55em;
+  max-width: 100%; overflow: hidden;
+}
 .k-syl { position: relative; display: inline-block; white-space: pre; }
-.k-chord { position: absolute; left: 0; bottom: 100%; margin-bottom: .28em; padding: .05em .12em; font: 800 .62em/1 Manrope, sans-serif; font-style: normal; color: var(--chord); white-space: nowrap; border-radius: .3em; transition: background .15s, box-shadow .15s; }
+.k-chord { position: absolute; left: 0; bottom: 100%; margin-bottom: .22em; padding: .05em .12em; font: 800 .62em/1 Manrope, sans-serif; font-style: normal; color: var(--chord); white-space: nowrap; border-radius: .3em; transition: background .15s, box-shadow .15s; }
 .k-chord.hit { color: #0a3ccc; background: #dbe6ff; box-shadow: 0 -.02em 0 .14em #dbe6ff; }
 .k-text { background-image: linear-gradient(90deg, var(--gold) var(--wipe, 0%), #141d35 var(--wipe, 0%)); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
 .k-row.waiting .k-text { background-image: linear-gradient(90deg, #1c2744, #1c2744); }
@@ -409,8 +439,11 @@ ul, ol { list-style: none; }
 .progress-track > div { height: 100%; border-radius: 10px; background: var(--accent); transition: width .2s; }
 
 /* instrumental sections: songbook chord chart — label fixed, chords wrap under first chord */
-.k-row.instrumental { justify-content: flex-start; text-align: left; }
-.k-chart { display: flex; align-items: flex-start; gap: .35em; width: 100%; min-width: 0; font: 800 calc(var(--kf) * .95)/1.35 Manrope, sans-serif; padding-top: .3em; }
+.k-row.instrumental { justify-content: flex-start; align-items: center; text-align: left; }
+.k-chart {
+  display: flex; align-items: flex-start; gap: .35em; width: 100%; max-width: 100%; min-width: 0;
+  overflow: hidden; font: 800 calc(var(--kf) * .95)/1.35 Manrope, sans-serif; padding-top: .3em;
+}
 .k-section { flex: 0 0 auto; font: 600 calc(var(--kf) * .5) 'IBM Plex Sans Thai', sans-serif; color: var(--muted); border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: .1em .7em; margin-top: .28em; }
 .k-chart-chords { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-start; gap: .15em .1em; flex: 1; min-width: 0; }
 .k-step { display: inline-flex; align-items: baseline; }

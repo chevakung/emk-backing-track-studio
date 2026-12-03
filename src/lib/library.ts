@@ -12,7 +12,6 @@ import {
   removePersistedRoot,
   resolveSongFile,
   saveBytesWithPicker,
-  scanDirectoryForEmk,
   supportsDirectoryPicker,
   supportsOpenFilePicker,
   writeEmkUnderImports,
@@ -51,65 +50,93 @@ export async function addDirectoryToLibrary(opts: {
   const root: LibraryRoot = { id: uid(), name: handle.name, kind: 'directory', createdAt: Date.now() };
   await persistDirectoryRoot(root.id, handle);
   await insertRoot(root);
-  const scanned = await scanDirectoryForEmk(handle, {
-    signal: opts.signal,
-    onProgress: (p) => opts.onProgress?.({ ...p, phase: 'scan' })
-  });
-  if (opts.signal?.cancelled) {
-    await removePersistedRoot(root.id);
-    const { deleteRoot } = await import('./sqlite');
-    await deleteRoot(root.id);
-    throw new Error('cancelled');
-  }
 
   let added = 0;
+  let scanned = 0;
+  let seen = 0;
   const batch: SongInsert[] = [];
   const flush = async () => {
     if (!batch.length) return;
     added += await insertSongsSkipExisting(batch.splice(0, batch.length));
   };
 
-  for (let i = 0; i < scanned.length; i++) {
-    if (opts.signal?.cancelled) throw new Error('cancelled');
-    const f = scanned[i];
-    opts.onProgress?.({
-      seen: i + 1,
-      found: scanned.length,
-      name: `อ่านชื่อเพลง ${i + 1}/${scanned.length} · ${f.fileName}`,
-      phase: 'insert'
-    });
-    let title = f.fileName.replace(/\.emk$/i, '');
-    let artist = '';
-    let decodeStatus: SongRecord['decodeStatus'] = 'pending';
-    try {
-      const file = await fileFromDirectory(handle, f.relativePath);
-      const meta = await peekEmkInfo(file);
-      title = meta.title || title;
-      artist = meta.artist;
-      decodeStatus = 'metadata-only';
-    } catch {
-      /* keep filename fallback */
+  // One pass: walk → read songInfo → insert. No deferred re-read of the same files.
+  type DirLike = FileSystemDirectoryHandle & {
+    entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
+  };
+  type FileLike = FileSystemFileHandle & { getFile(): Promise<File> };
+
+  const walk = async (node: FileSystemDirectoryHandle, prefix: string) => {
+    for await (const [name, entry] of (node as DirLike).entries()) {
+      if (opts.signal?.cancelled) throw new Error('cancelled');
+      if (entry.kind === 'directory') {
+        await walk(entry as FileSystemDirectoryHandle, prefix ? `${prefix}/${name}` : name);
+        continue;
+      }
+      seen++;
+      if (!name.toLowerCase().endsWith('.emk')) {
+        if (seen % 80 === 0) opts.onProgress?.({ seen, found: scanned, name, phase: 'scan' });
+        continue;
+      }
+
+      const relativePath = prefix ? `${prefix}/${name}` : name;
+      const file = await (entry as FileLike).getFile();
+      scanned++;
+      opts.onProgress?.({
+        seen: scanned,
+        found: scanned,
+        name: `อ่านชื่อ · ${name}`,
+        phase: 'insert'
+      });
+
+      let title = name.replace(/\.emk$/i, '');
+      let artist = '';
+      let year: number | undefined;
+      let decodeStatus: SongInsert['decodeStatus'] = 'pending';
+      try {
+        const meta = await peekEmkInfo(file);
+        title = meta.title || title;
+        artist = meta.artist || '';
+        year = meta.year;
+        decodeStatus = 'metadata-only';
+      } catch {
+        /* keep filename */
+      }
+
+      batch.push({
+        id: uid(),
+        rootId: root.id,
+        relativePath,
+        fileName: name,
+        fileCode: name.replace(/\.emk$/i, '').trim().toUpperCase(),
+        folderPath: prefix || handle.name,
+        size: file.size,
+        lastModified: file.lastModified,
+        title,
+        artist,
+        year,
+        decodeStatus,
+        importedAt: Date.now()
+      });
+      if (batch.length >= 40) await flush();
+      if (scanned % 8 === 0) await new Promise((r) => setTimeout(r, 0));
     }
-    batch.push({
-      id: uid(),
-      rootId: root.id,
-      relativePath: f.relativePath,
-      fileName: f.fileName,
-      fileCode: f.fileName.replace(/\.emk$/i, '').trim().toUpperCase(),
-      folderPath: f.relativePath.includes('/') ? f.relativePath.split('/').slice(0, -1).join('/') : handle.name,
-      size: f.size,
-      lastModified: f.lastModified,
-      title,
-      artist,
-      decodeStatus,
-      importedAt: Date.now()
-    });
-    if (batch.length >= 40) await flush();
-    // Yield so the progress dialog can paint.
-    if (i % 8 === 7) await new Promise((r) => setTimeout(r, 0));
+  };
+
+  try {
+    await walk(handle, '');
+    await flush();
+  } catch (err) {
+    if ((err as Error)?.message === 'cancelled') {
+      await removePersistedRoot(root.id);
+      const { deleteRoot } = await import('./sqlite');
+      await deleteRoot(root.id);
+    }
+    throw err;
   }
-  await flush();
-  return { root, added, scanned: scanned.length };
+
+  opts.onProgress?.({ seen, found: scanned, name: '', phase: 'insert' });
+  return { root, added, scanned };
 }
 
 export async function addFilesToLibrary(opts?: {
@@ -120,10 +147,11 @@ export async function addFilesToLibrary(opts?: {
   if (!handles.length) return { added: 0, roots: 0 };
   let added = 0;
   let roots = 0;
+  const songBatch: SongInsert[] = [];
   for (let i = 0; i < handles.length; i++) {
     const handle = handles[i];
     if (!handle.name.toLowerCase().endsWith('.emk')) continue;
-    opts?.onProgress?.({ done: i, total: handles.length, name: handle.name });
+    opts?.onProgress?.({ done: i + 1, total: handles.length, name: handle.name });
     const root: LibraryRoot = { id: uid(), name: handle.name, kind: 'loose', createdAt: Date.now() };
     await persistLooseFileRoot(root.id, handle);
     await insertRoot(root);
@@ -131,14 +159,16 @@ export async function addFilesToLibrary(opts?: {
     const file = await handle.getFile();
     let title = handle.name.replace(/\.emk$/i, '');
     let artist = '';
-    let decodeStatus: SongRecord['decodeStatus'] = 'pending';
+    let year: number | undefined;
+    let decodeStatus: SongInsert['decodeStatus'] = 'pending';
     try {
       const meta = await peekEmkInfo(file);
       title = meta.title || title;
-      artist = meta.artist;
+      artist = meta.artist || '';
+      year = meta.year;
       decodeStatus = 'metadata-only';
-    } catch { /* fallback */ }
-    added += await insertSongsSkipExisting([{
+    } catch { /* filename fallback */ }
+    songBatch.push({
       id: uid(),
       rootId: root.id,
       relativePath: handle.name,
@@ -149,11 +179,25 @@ export async function addFilesToLibrary(opts?: {
       lastModified: file.lastModified,
       title,
       artist,
+      year,
       decodeStatus,
       importedAt: Date.now()
-    }]);
+    });
+    if (songBatch.length >= 40) {
+      added += await insertSongsSkipExisting(songBatch.splice(0, songBatch.length));
+    }
+    if (i % 8 === 7) await new Promise((r) => setTimeout(r, 0));
   }
+  if (songBatch.length) added += await insertSongsSkipExisting(songBatch);
   return { added, roots };
+}
+
+function enrichConcurrency(): number {
+  if (typeof navigator === 'undefined') return 3;
+  const cores = navigator.hardwareConcurrency || 4;
+  const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  if (mobile) return Math.min(2, Math.max(1, Math.floor(cores / 2)));
+  return Math.min(4, Math.max(2, Math.floor(cores / 2)));
 }
 
 /** Fill title/artist for songs that were imported as filenames only (e.g. older scans). */
@@ -161,26 +205,45 @@ export async function enrichPendingTitles(opts: {
   signal?: { cancelled: boolean };
   onProgress?: (p: { done: number; name: string }) => void;
   limit?: number;
+  concurrency?: number;
 }): Promise<number> {
   const batch = await listSongsNeedingTitlePeek(opts.limit ?? 60);
+  if (!batch.length) return 0;
+  const workers = Math.max(1, opts.concurrency ?? enrichConcurrency());
+  let cursor = 0;
   let done = 0;
-  for (const song of batch) {
-    if (opts.signal?.cancelled) break;
-    opts.onProgress?.({ done, name: song.fileName });
-    try {
-      const file = await resolveSongFile(song.rootId, song.relativePath);
-      const meta = await peekEmkInfo(file);
-      if (song.titleManual) continue;
-      await updateSong(song.id, {
-        title: meta.title || song.title,
-        artist: meta.artist || song.artist,
-        decodeStatus: song.decodeStatus === 'pending' ? 'metadata-only' : song.decodeStatus
-      });
-      done++;
-    } catch {
-      /* skip unreadable */
+
+  const runOne = async () => {
+    while (cursor < batch.length) {
+      if (opts.signal?.cancelled) return;
+      const song = batch[cursor++];
+      opts.onProgress?.({ done, name: song.fileName });
+      try {
+        const file = await resolveSongFile(song.rootId, song.relativePath);
+        const meta = await peekEmkInfo(file);
+        if (!song.titleManual) {
+          await updateSong(song.id, {
+            title: meta.title || song.title,
+            artist: meta.artist || song.artist,
+            year: meta.year ?? song.year,
+            decodeStatus: 'metadata-only'
+          });
+        } else {
+          await updateSong(song.id, { decodeStatus: 'metadata-only' });
+        }
+        done++;
+      } catch {
+        // Mark done so a bad file does not block the pending queue forever.
+        try {
+          await updateSong(song.id, { decodeStatus: 'metadata-only' });
+        } catch { /* ignore */ }
+      }
+      // Let the UI paint between heavy EMK decodes (especially on mobile).
+      await new Promise((r) => setTimeout(r, 0));
     }
-  }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(workers, batch.length) }, () => runOne()));
   return done;
 }
 

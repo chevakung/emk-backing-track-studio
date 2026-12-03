@@ -1,6 +1,7 @@
 import { decodeEmkClient, parseSongInfoClient } from '@karaplay/file-coder';
 import { Midi } from '@tonejs/midi';
 import { Buffer } from 'buffer';
+import { Inflate } from 'pako';
 import type { SongRecord, TrackMix } from '../types';
 import { DRUM_CATEGORIES, drumCategoryOf, readTrackVolumes } from './trackRouting';
 import { buildLyricTimeline, fallbackLinesFromRaw, LYRIC_SYNC_VERSION } from './lyrics';
@@ -13,6 +14,84 @@ const bytes = (value: unknown): Uint8Array | null => {
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   return null;
 };
+
+/** Same key / zlib filter as @karaplay/file-coder — used only for lightweight songInfo peek. */
+const EMK_XOR_KEY = new Uint8Array([0xaf, 0xf2, 0x4c, 0x9c, 0xe9, 0xea, 0x99, 0x43]);
+const EMK_MAGIC = '.SFDS';
+const ZLIB_SECOND_BYTES = new Set([0x01, 0x5e, 0x9c, 0xda, 0x7d, 0x20, 0xbb]);
+
+function xorDecryptEmk(raw: ArrayBuffer): Uint8Array {
+  const src = new Uint8Array(raw);
+  const out = new Uint8Array(src.length);
+  for (let i = 0; i < src.length; i++) out[i] = src[i] ^ EMK_XOR_KEY[i & 7];
+  return out;
+}
+
+function asciiPrefix(data: Uint8Array, n = 16): string {
+  const len = Math.min(n, data.length);
+  let s = '';
+  for (let i = 0; i < len; i++) s += String.fromCharCode(data[i]);
+  return s;
+}
+
+/** Inflate one zlib stream at offset; returns payload + how many input bytes were consumed. */
+function inflateAt(data: Uint8Array, offset: number): { payload: Uint8Array; consumed: number } | null {
+  try {
+    const input = data.subarray(offset);
+    const inflator = new Inflate();
+    inflator.push(input, true);
+    if (inflator.err || !inflator.result) return null;
+    const payload =
+      typeof inflator.result === 'string'
+        ? new TextEncoder().encode(inflator.result)
+        : (inflator.result as Uint8Array);
+    // @types/pako omits strm; avail_in tells how much of the input was left unused.
+    const avail = (inflator as unknown as { strm?: { avail_in?: number } }).strm?.avail_in ?? 0;
+    const consumed = Math.max(1, input.length - avail);
+    return { payload, consumed };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extract TITLE/ARTIST from the small CODE= zlib block only.
+ * Stops as soon as songInfo is found — never inflates MIDI/lyrics (those make full decodeEmk slow).
+ */
+function peekSongInfoFromRaw(raw: ArrayBuffer): Record<string, string> | null {
+  const decrypted = xorDecryptEmk(raw);
+  if (asciiPrefix(decrypted, EMK_MAGIC.length) !== EMK_MAGIC) return null;
+
+  for (let i = 0; i < decrypted.length - 2; ) {
+    const b0 = decrypted[i];
+    const b1 = decrypted[i + 1];
+    if (b0 !== 0x78 || !ZLIB_SECOND_BYTES.has(b1)) {
+      i++;
+      continue;
+    }
+    const hit = inflateAt(decrypted, i);
+    if (!hit) {
+      i++;
+      continue;
+    }
+    const prefix = asciiPrefix(hit.payload, 16);
+    if (prefix.startsWith('CODE=')) {
+      const text = new TextDecoder('windows-874', { fatal: false }).decode(hit.payload);
+      const info: Record<string, string> = {};
+      for (const line of text.split(/\r?\n/)) {
+        const eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        const key = line.slice(0, eq).trim().toUpperCase();
+        const value = line.slice(eq + 1).trim();
+        if (key) info[key] = value;
+      }
+      return info;
+    }
+    // Skip past this zlib stream so we do not re-scan inside compressed bytes.
+    i += hit.consumed;
+  }
+  return null;
+}
 
 export async function sha256(file: File): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
@@ -60,37 +139,18 @@ export type DecodeResult = {
 export type EmkPeekInfo = { title: string; artist: string; year?: number };
 
 /**
- * Fast read of title/artist from EMK songInfo (and lyric header fallback).
- * Skips MIDI analysis so folder import can show real names before first play.
+ * Fast read of title/artist from EMK songInfo only.
+ * Does not run full decodeEmk (which inflates MIDI/lyrics and is the mobile import bottleneck).
  */
 export async function peekEmkInfo(file: File): Promise<EmkPeekInfo> {
   const fallbackTitle = file.name.replace(/\.emk$/i, '');
   try {
-    const decoded = decodeEmkClient(Buffer.from(await file.arrayBuffer())) as Record<string, unknown>;
-    const infoBytes = bytes(decoded.songInfo);
-    let title = '';
-    let artist = '';
-    let year: number | undefined;
-    if (infoBytes) {
-      const info = parseSongInfoClient(Buffer.from(infoBytes)) as Record<string, unknown>;
-      title = safeString(info.TITLE ?? info.title, '');
-      artist = safeString(info.ARTIST ?? info.artist, '');
-      year = parseSongYear(info);
-    }
-    if ((!title || !artist) && (decoded.lyric || decoded.lyrics)) {
-      const lyricBytes = bytes(decoded.lyric ?? decoded.lyrics);
-      if (lyricBytes) {
-        const lines = new TextDecoder('windows-874')
-          .decode(lyricBytes)
-          .split(/\r?\n/)
-          .map((l) => l.replace(/\r$/, '').trim())
-          .filter(Boolean);
-        // Common EMK lyric header: song name, then artist (skip decorative Intro lines).
-        const useful = lines.filter((l) => !/^(intro|outro|solo|ดนตรี|\.+)/i.test(l.replace(/[\s.*>_\-]+/g, '')) && l.length < 80);
-        if (!title && useful[0]) title = useful[0].replace(/^(เพลง|song)\s*[:：]\s*/i, '');
-        if (!artist && useful[1]) artist = useful[1].replace(/^(ศิลปิน|art(ist)?)\s*[:：]\s*/i, '');
-      }
-    }
+    const raw = await file.arrayBuffer();
+    const info = peekSongInfoFromRaw(raw);
+    if (!info) return { title: fallbackTitle, artist: '' };
+    const title = safeString(info.TITLE ?? info.title, '');
+    const artist = safeString(info.ARTIST ?? info.artist, '');
+    const year = parseSongYear(info);
     return { title: title || fallbackTitle, artist, year };
   } catch {
     return { title: fallbackTitle, artist: '' };

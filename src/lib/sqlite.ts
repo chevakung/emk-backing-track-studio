@@ -276,7 +276,7 @@ export async function deleteRoot(rootId: string) {
 export type SongInsert = Pick<
   SongRecord,
   'id' | 'rootId' | 'relativePath' | 'fileName' | 'fileCode' | 'folderPath' | 'size' | 'lastModified' | 'title' | 'artist' | 'importedAt'
-> & { decodeStatus?: SongRecord['decodeStatus'] };
+> & { decodeStatus?: SongRecord['decodeStatus']; year?: number };
 
 /** Insert songs; skips rows that already exist at the same root+path. Returns how many were added. */
 export async function insertSongsSkipExisting(rows: SongInsert[]): Promise<number> {
@@ -291,12 +291,12 @@ export async function insertSongsSkipExisting(rows: SongInsert[]): Promise<numbe
       d.exec({
         sql: `INSERT INTO songs (
           id, rootId, relativePath, fileName, fileCode, folderPath, size, lastModified,
-          title, artist, key, tempo, ppq, duration, trackCount, channels, checksum,
+          title, artist, year, key, tempo, ppq, duration, trackCount, channels, checksum,
           decodeStatus, importedAt
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '—', 0, 480, 0, 0, '[]', '', ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '—', 0, 480, 0, 0, '[]', '', ?, ?)`,
         bind: [
           s.id, s.rootId, s.relativePath, s.fileName, s.fileCode, s.folderPath, s.size, s.lastModified,
-          s.title, s.artist ?? '', s.decodeStatus ?? 'pending', s.importedAt
+          s.title, s.artist ?? '', s.year ?? null, s.decodeStatus ?? 'pending', s.importedAt
         ]
       });
       added++;
@@ -310,15 +310,14 @@ export async function insertSongsSkipExisting(rows: SongInsert[]): Promise<numbe
   return added;
 }
 
-/** Songs that still only have a filename as the title (need peekEmkInfo). */
+/** Songs imported as filenames only — one deferred peekEmkInfo pass each. */
 export async function listSongsNeedingTitlePeek(limit = 40): Promise<SongRecord[]> {
   await openLibraryDb();
   const rows = requireDb().exec({
     sql: `SELECT * FROM songs
           WHERE titleManual = 0
-            AND (decodeStatus = 'pending' OR decodeStatus = 'metadata-only')
-            AND (artist = '' OR title = replace(fileName, '.emk', '') OR title = replace(fileName, '.EMK', ''))
-          ORDER BY title COLLATE NOCASE
+            AND decodeStatus = 'pending'
+          ORDER BY importedAt DESC
           LIMIT ?`,
     bind: [limit],
     rowMode: 'object',
