@@ -74,6 +74,10 @@ export async function getRootHandle(id: string): Promise<RootHandleRow | undefin
   return db.rootHandles.get(id);
 }
 
+export async function listRootHandles(): Promise<RootHandleRow[]> {
+  return db.rootHandles.toArray();
+}
+
 export async function deleteRootHandle(id: string) {
   await db.rootHandles.delete(id);
 }

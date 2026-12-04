@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, startTransition } from 'react';
 import { createPortal } from 'react-dom';
 import type { CSSProperties, ReactNode } from 'react';
 import {
@@ -13,7 +13,7 @@ import { analyzeChords, CHORD_ANALYSIS_VERSION, transposeChord } from './lib/cho
 import { AudioPlayer } from './lib/audio';
 import { secondsToTicks, ticksToSeconds } from './lib/timing';
 import { DRUM_CATEGORIES, routeMidi } from './lib/trackRouting';
-import { resolveSongFile } from './lib/fsAccess';
+import { resolveSongFile, warmPersistedRootPermissions } from './lib/fsAccess';
 import {
   addDirectoryToLibrary,
   addFilesToLibrary,
@@ -250,7 +250,10 @@ export default function App() {
   const queueIndex = queue.findIndex((e) => e.entryId === playingEntryId);
   const hasSearch = query.trim().length > 0;
 
+  const recGenRef = useRef(0);
+
   async function refreshRecommendations() {
+    const gen = ++recGenRef.current;
     try {
       const exclude = new Set(queueRef.current.map((e) => e.song.id));
       const rec = await buildRecommendations({
@@ -258,9 +261,11 @@ export default function App() {
         excludeIds: exclude,
         limit: 20
       });
+      if (gen !== recGenRef.current) return;
       setRecsUpNext(rec.upNext);
       setRecsForYou(rec.forYou);
     } catch {
+      if (gen !== recGenRef.current) return;
       setRecsUpNext([]);
       setRecsForYou([]);
     }
@@ -270,9 +275,14 @@ export default function App() {
     const v = viewRef.current;
     if (v.kind === 'all') {
       setSideList([]);
-      void refreshRecommendations();
+      // Defer heavy recommend rebuild so the nav highlight paints first.
+      window.setTimeout(() => {
+        if (viewRef.current.kind === 'all') void refreshRecommendations();
+      }, 0);
       return;
     }
+    // Cancel any in-flight recommend work when leaving the library tab.
+    recGenRef.current++;
     if (v.kind === 'queue') {
       setSideList([]);
       return;
@@ -292,21 +302,29 @@ export default function App() {
     setSideList(await searchSongs('', 0, SIDE_LIST_LIMIT, v));
   }
 
-  async function refreshLibrary(opts?: { selectId?: string }) {
-    const q = query.trim();
-    const [allCounts, playlistRows] = await Promise.all([getLibraryCounts(), listPlaylists()]);
-    setCounts(allCounts);
-    setPlaylists(playlistRows);
-    setLibraryCount(allCounts.all);
-    if (!q) {
+  async function runSearch(q: string) {
+    const trimmed = q.trim();
+    if (!trimmed) {
       setSongs([]);
       setSongTotal(0);
-    } else {
-      // Search always covers the full library, regardless of the active nav page.
-      const searchView: LibraryView = { kind: 'all' };
-      const total = await countSongs(q, searchView);
-      setSongTotal(total);
-      setSongs(await searchSongs(q, 0, SEARCH_LIMIT, searchView));
+      return;
+    }
+    const searchView: LibraryView = { kind: 'all' };
+    // Fetch one extra row instead of running a separate full-table COUNT(*) scan.
+    const hits = await searchSongs(trimmed, 0, SEARCH_LIMIT + 1, searchView);
+    const hasMore = hits.length > SEARCH_LIMIT;
+    const shown = hasMore ? hits.slice(0, SEARCH_LIMIT) : hits;
+    setSongs(shown);
+    setSongTotal(hasMore ? SEARCH_LIMIT + 1 : shown.length);
+  }
+
+  async function refreshLibrary(opts?: { selectId?: string; sideOnly?: boolean }) {
+    if (!opts?.sideOnly) {
+      const [allCounts, playlistRows] = await Promise.all([getLibraryCounts(), listPlaylists()]);
+      setCounts(allCounts);
+      setPlaylists(playlistRows);
+      setLibraryCount(allCounts.all);
+      await runSearch(query);
     }
     await refreshSidePanel();
     if (opts?.selectId) {
@@ -335,22 +353,23 @@ export default function App() {
     })();
   }, []);
 
+  // Typing in search: only query search hits — do not recount library or rebuild recommendations.
   useEffect(() => {
     if (booting) return;
-    const t = window.setTimeout(() => { void refreshLibrary(); }, 200);
+    if (!query.trim()) {
+      setSongs([]);
+      setSongTotal(0);
+      return;
+    }
+    const t = window.setTimeout(() => { void runSearch(query); }, 160);
     return () => window.clearTimeout(t);
   }, [query]);
 
+  // View / playlist browse: only refresh the side list — skip recounting 100k+ songs.
   useEffect(() => {
     if (booting) return;
-    setPlaylistBrowse(null);
-    void refreshLibrary();
-  }, [view]);
-
-  useEffect(() => {
-    if (booting) return;
-    void refreshSidePanel();
-  }, [playlistBrowse]);
+    void refreshLibrary({ sideOnly: true });
+  }, [view, playlistBrowse]);
 
   useEffect(() => {
     if (!playing) return;
@@ -432,6 +451,25 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Mobile browsers: unlock audio + folder access on the first tap so later songs don't re-prompt.
+  useEffect(() => {
+    let warmed = false;
+    const onGesture = () => {
+      void player.unlock();
+      if (warmed) return;
+      warmed = true;
+      void warmPersistedRootPermissions().catch(() => { warmed = false; });
+    };
+    window.addEventListener('pointerdown', onGesture, true);
+    window.addEventListener('touchend', onGesture, true);
+    window.addEventListener('keydown', onGesture, true);
+    return () => {
+      window.removeEventListener('pointerdown', onGesture, true);
+      window.removeEventListener('touchend', onGesture, true);
+      window.removeEventListener('keydown', onGesture, true);
+    };
   }, []);
 
   async function persistSoundFont(file: File) {
@@ -802,11 +840,11 @@ export default function App() {
     setSideList((rows) => rows.map((s) => (s.id === id ? { ...s, lastPlayedAt: now } : s)));
     const seed = activeSong?.id === id ? { ...activeSong, lastPlayedAt: now } : await (await import('./lib/sqlite')).getSong(id);
     if (seed) noteSongPlayed(seed);
-    setCounts(await getLibraryCounts());
     if (viewRef.current.kind === 'all') void refreshRecommendations();
   }
   function playSong() {
     if (playing || !activeSong) return;
+    void player.unlock();
     if (loaded && player.isLoaded) { player.play(); setPlaying(true); }
     else void startPlayback();
   }
@@ -913,6 +951,7 @@ export default function App() {
     queueRef.current = next;
     setQueue(next);
     setNotice(`ใส่คิวแล้ว: ${song.title}`);
+    if (query.trim()) setQuery('');
     // First song (or nothing loaded yet) → show it on the play stage immediately.
     const shouldOpen = prev.length === 0 || !playingEntryIdRef.current;
     if (shouldOpen) {
@@ -1068,12 +1107,14 @@ export default function App() {
     await updateSong(song.id, { favorite });
     const patch = (s: SongRecord) => (s.id === song.id ? { ...s, favorite } : s);
     setSongs((rows) => rows.map(patch));
-    setSideList((rows) => rows.map(patch));
+    setSideList((rows) => (viewRef.current.kind === 'favorites' && !favorite
+      ? rows.filter((s) => s.id !== song.id)
+      : rows.map(patch)));
     setRecsUpNext((rows) => rows.map(patch));
     setRecsForYou((rows) => rows.map(patch));
     setQueue((rows) => rows.map((e) => (e.song.id === song.id ? { ...e, song: { ...e.song, favorite } } : e)));
     setActiveSong((s) => (s && s.id === song.id ? { ...s, favorite } : s));
-    await refreshLibrary();
+    setCounts((c) => ({ ...c, favorites: Math.max(0, c.favorites + (favorite ? 1 : -1)) }));
   }
 
   async function openPlaylistPicker(song: SongRecord) {
@@ -1247,13 +1288,32 @@ export default function App() {
     await replaceGroups(activeSong.id, fresh);
     await applyMixerRouting(activeSong.id);
   }
-  async function removeSong(song: SongRecord) {
-    if (!window.confirm(`ลบ "${song.title}" ออกจากคลัง?\nไฟล์ต้นฉบับในเครื่องของคุณจะไม่ถูกลบ`)) return;
-    if (song.id === selectedId) { stopSong(); setSelectedId(null); setActiveSong(null); setPlayingEntryId(null); midiSessionRef.current = null; }
+  async function removeSong(song: SongRecord, mode: 'library' | 'file') {
+    if (mode === 'library') {
+      if (!window.confirm(`ลบชื่อ “${song.title}” ออกจากคลัง?\nไฟล์ .emk บนเครื่องจะยังอยู่`)) return;
+    } else {
+      if (!window.confirm(
+        `ลบทั้งชื่อและไฟล์จริงของ “${song.title}”?\nจะลบไฟล์ ${song.fileName} ออกจากโฟลเดอร์ด้วย และกู้คืนไม่ได้จากแอปนี้`
+      )) return;
+    }
+    if (song.id === selectedId) {
+      stopSong();
+      setSelectedId(null);
+      setActiveSong(null);
+      setPlayingEntryId(null);
+      midiSessionRef.current = null;
+    }
     setQueue((rows) => rows.filter((e) => e.song.id !== song.id));
-    await removeSongFromLibrary(song.id);
-    await refreshLibrary();
-    setNotice(`ลบ "${song.title}" แล้ว`);
+    try {
+      await removeSongFromLibrary(song.id, { deleteFile: mode === 'file' });
+      await refreshLibrary();
+      setNotice(mode === 'file'
+        ? `ลบชื่อและไฟล์ “${song.title}” แล้ว`
+        : `ลบ “${song.title}” ออกจากคลังแล้ว (ไฟล์ยังอยู่)`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'ลบไม่สำเร็จ');
+      await refreshLibrary();
+    }
   }
 
   async function clearLibrary() {
@@ -1341,7 +1401,17 @@ export default function App() {
   };
 
   const navItem = (kind: LibraryView['kind'], icon: ReactNode, label: string, count?: number) => (
-    <button type="button" className={`nav-item${view.kind === kind ? ' active' : ''}`} onClick={() => setView({ kind } as LibraryView)} aria-current={view.kind === kind ? 'page' : undefined}>
+    <button
+      type="button"
+      className={`nav-item${view.kind === kind ? ' active' : ''}`}
+      onClick={() => {
+        startTransition(() => {
+          setPlaylistBrowse(null);
+          setView({ kind } as LibraryView);
+        });
+      }}
+      aria-current={view.kind === kind ? 'page' : undefined}
+    >
       {icon}<span>{label}</span>{count !== undefined && <em>{count.toLocaleString('th-TH')}</em>}
     </button>
   );
@@ -1408,6 +1478,15 @@ export default function App() {
               <button type="button" role="menuitem" onClick={() => { setMenu(null); openFilePicker(sfRef.current); }}>
                 <Disc3 size={16} /> {sfMissing ? 'เลือก SoundFont' : `SoundFont: ${soundFontName || 'เปลี่ยน'}`}
               </button>
+              <button type="button" role="menuitem" onClick={() => { setMenu(null); void startAddFiles(); }}>
+                <FileUp size={16} /> นำเข้าไฟล์ .emk
+              </button>
+              <button type="button" role="menuitem" onClick={() => { setMenu(null); void startAddFolder(); }}>
+                <FolderOpen size={16} /> นำเข้าโฟลเดอร์
+              </button>
+              <button type="button" role="menuitem" onClick={() => { setMenu(null); void startImportPacks(); }}>
+                <PackageOpen size={16} /> นำเข้า .emkpack
+              </button>
               <button
                 type="button"
                 role="menuitem"
@@ -1441,7 +1520,13 @@ export default function App() {
                   <Trash2 size={16} /> ล้างคลังเพลงทั้งหมด
                 </button>
               )}
-              <p>{sfMissing ? 'ต้องเลือก SoundFont (.sf2 / .sf3) ก่อนจึงจะมีเสียง' : 'SoundFont ถูกจำไว้ในเบราว์เซอร์แล้ว'}</p>
+              <p>
+                {sfMissing
+                  ? 'ต้องเลือก SoundFont (.sf2 / .sf3) ก่อนจึงจะมีเสียง'
+                  : fsOk
+                    ? 'นำเข้าโฟลเดอร์ = สแกนทั้งชุด · แพ็กแตก .emk ลง Imports'
+                    : 'นำเข้าโฟลเดอร์ต้องใช้ Chrome หรือ Edge'}
+              </p>
             </div>
           )}
         </div>
@@ -1461,7 +1546,7 @@ export default function App() {
                   <div className="search-results" role="listbox" aria-label="ผลการค้นหา">
                     <div className="search-results-head">
                       <span>{viewFilterLabel}</span>
-                      <em>{songTotal.toLocaleString('th-TH')} ผล · คลิกเพื่อใส่คิว</em>
+                      <em>{songTotal > SEARCH_LIMIT ? `${SEARCH_LIMIT}+` : songTotal.toLocaleString('th-TH')} ผล · คลิกเพื่อใส่คิว</em>
                     </div>
                     {songs.length === 0 ? (
                       <p className="search-empty">ไม่พบเพลงที่ตรงกับ “{query.trim()}”</p>
@@ -1471,7 +1556,7 @@ export default function App() {
                       </ul>
                     )}
                     {songTotal > songs.length && (
-                      <p className="search-more">แสดง {songs.length} จาก {songTotal.toLocaleString('th-TH')} — พิมพ์ให้เฉพาะเจาะจงขึ้น</p>
+                      <p className="search-more">แสดง {songs.length} รายการแรก — พิมพ์ให้เฉพาะเจาะจงขึ้น</p>
                     )}
                   </div>
                 )}
@@ -1518,7 +1603,7 @@ export default function App() {
                   {libraryCount === 0 && (view.kind === 'all' || view.kind === 'queue') ? (
                     <div className="side-empty">
                       <b>ยังไม่มีเพลง</b>
-                      <p>นำเข้าไฟล์ EMK ด้านล่าง</p>
+                      <p>ไปที่ตั้งค่า (ไอคอนเฟือง) → นำเข้าไฟล์ / โฟลเดอร์</p>
                     </div>
                   ) : view.kind === 'queue' ? (
                     queue.length === 0 ? (
@@ -1570,7 +1655,7 @@ export default function App() {
                       ) : (
                         <div className="side-empty">
                           <b>เริ่มจากค้นหาหรือนำเข้าเพลง</b>
-                          <p>เมื่อมีประวัติการเล่น จะแนะนำเพลงที่คุณอาจชอบที่นี่</p>
+                          <p>นำเข้าได้ที่ตั้งค่า (ไอคอนเฟือง) · เมื่อมีประวัติการเล่น จะแนะนำเพลงที่นี่</p>
                         </div>
                       )}
                     </div>
@@ -1597,26 +1682,6 @@ export default function App() {
                         </li>
                       ) : sideList.map((song) => librarySongRow(song, song.id))}
                     </ul>
-                  )}
-                </div>
-              </div>
-              <div className="side-foot">
-                <div className="split-btn menu-anchor">
-                  <button type="button" className="split-main" onClick={() => void startAddFiles()}><FolderOpen size={18} /> นำเข้าไฟล์ EMK</button>
-                  <button type="button" className="split-caret" aria-label="ตัวเลือกการนำเข้า" aria-haspopup="menu" aria-expanded={menu === 'add'} onClick={(e) => { e.stopPropagation(); setMenuPos(null); setMenu(menu === 'add' ? null : 'add'); }}><ChevronDown size={18} /></button>
-                  {menu === 'add' && (
-                    <div className="popover up" role="menu" onClick={(e) => e.stopPropagation()}>
-                      <button type="button" role="menuitem" onClick={(e) => { e.stopPropagation(); void startAddFiles(); }}>
-                        <FileUp size={16} /> เลือกไฟล์ .emk
-                      </button>
-                      <button type="button" role="menuitem" onClick={(e) => { e.stopPropagation(); void startAddFolder(); }}>
-                        <FolderOpen size={16} /> นำเข้าโฟลเดอร์
-                      </button>
-                      <button type="button" role="menuitem" onClick={(e) => { e.stopPropagation(); void startImportPacks(); }}>
-                        <PackageOpen size={16} /> นำเข้า .emkpack
-                      </button>
-                      <p>{fsOk ? 'โฟลเดอร์ = สแกนทั้งชุด · แพ็กแตก .emk ลง Imports พร้อมคีย์/มิกเซอร์/คอร์ด' : 'ต้องใช้ Chrome หรือ Edge'}</p>
-                    </div>
                   )}
                 </div>
               </div>
@@ -1886,7 +1951,12 @@ export default function App() {
               <button role="menuitem" onClick={() => { void startExportPack(menuSong.id); setMenuPos(null); }}>
                 <Package size={16} /> ส่งออก .emkpack
               </button>
-              <button role="menuitem" className="danger" onClick={() => { setMenu(null); setMenuPos(null); void removeSong(menuSong); }}><Trash2 size={16} /> ลบออกจากคลัง</button>
+              <button role="menuitem" className="danger" onClick={() => { setMenu(null); setMenuPos(null); void removeSong(menuSong, 'library'); }}>
+                <Trash2 size={16} /> ลบชื่อออกจากคลัง
+              </button>
+              <button role="menuitem" className="danger" onClick={() => { setMenu(null); setMenuPos(null); void removeSong(menuSong, 'file'); }}>
+                <Trash2 size={16} /> ลบทั้งชื่อและไฟล์จริง
+              </button>
             </>
           )}
           {menuPlaylist && (

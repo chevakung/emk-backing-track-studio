@@ -1,5 +1,5 @@
 import type { SongRecord } from '../types';
-import { getSong, searchSongs } from './sqlite';
+import { getSong, listSongsByArtist, searchSongs } from './sqlite';
 
 const PROFILE_KEY = 'emk-recommend-profile-v1';
 const MAX_PAIR_SOURCES = 200;
@@ -214,16 +214,17 @@ export async function buildRecommendations(opts: {
     }
   };
 
-  const recentRows = await searchSongs('', 0, 50, { kind: 'recent' });
-  const favoriteRows = await searchSongs('', 0, 80, { kind: 'favorites' });
-  const playlistRows = await searchSongs('', 0, 80, { kind: 'playlists' });
+  const [recentRows, favoriteRows, playlistRows] = await Promise.all([
+    searchSongs('', 0, 40, { kind: 'recent' }),
+    searchSongs('', 0, 40, { kind: 'favorites' }),
+    searchSongs('', 0, 40, { kind: 'playlists' })
+  ]);
   add(recentRows);
   add(favoriteRows);
   add(playlistRows);
 
   // Same artist as the song that is / was playing.
   const seedArtist = seed?.artist ? normArtist(seed.artist) : '';
-  if (seedArtist) add(await searchSongs(seed.artist.trim(), 0, 40, { kind: 'all' }));
 
   // Artists from favorites + playlists → other songs by those artists.
   const tasteOwned = new Set<string>();
@@ -246,20 +247,27 @@ export async function buildRecommendations(opts: {
 
   const tasteArtists = [...tasteArtistHits.entries()]
     .sort((a, b) => b[1].weight - a[1].weight)
-    .slice(0, 8);
-
-  for (const [key, { label }] of tasteArtists) {
-    if (key === seedArtist) continue;
-    add(await searchSongs(label, 0, 20, { kind: 'all' }));
-  }
+    .slice(0, 5);
 
   // Artists the user plays often (for variety when seed artist pool is thin).
   const topArtists = Object.entries(profile.artists)
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 4)
+    .slice(0, 3)
     .map(([a]) => a)
     .filter((a) => a && a !== seedArtist && !tasteArtistHits.has(a));
-  for (const a of topArtists) add(await searchSongs(a, 0, 15, { kind: 'all' }));
+
+  // Indexed artist lookups — avoids full-table LIKE scans over 100k+ songs.
+  const artistQueries: Promise<SongRecord[]>[] = [];
+  if (seedArtist && seed) artistQueries.push(listSongsByArtist(seed.artist, 24));
+  for (const [key, { label }] of tasteArtists) {
+    if (key === seedArtist) continue;
+    artistQueries.push(listSongsByArtist(label, 14));
+  }
+  for (const a of topArtists) artistQueries.push(listSongsByArtist(a, 10));
+  if (artistQueries.length) {
+    const batches = await Promise.all(artistQueries);
+    for (const rows of batches) add(rows);
+  }
 
   // Songs often played after this one (or the previous one).
   const pairSources = [opts.currentId, profile.lastSongId, seed?.id].filter(Boolean) as string[];

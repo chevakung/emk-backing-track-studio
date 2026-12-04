@@ -33,20 +33,38 @@ async function writePersisted(bytes: Uint8Array) {
   await writable.close();
 }
 
+let persistDirty = false;
+
+async function flushPersistNow() {
+  if (!persistDirty || !db || !sqlite3) return;
+  persistDirty = false;
+  try {
+    const data = sqlite3.capi.sqlite3_js_db_export(db);
+    await writePersisted(data);
+  } catch (err) {
+    console.error('sqlite persist', err);
+  }
+}
+
 function schedulePersist() {
   if (!db || !sqlite3) return;
+  persistDirty = true;
   window.clearTimeout(persistTimer);
   persistTimer = window.setTimeout(() => {
-    void (async () => {
-      if (!db || !sqlite3) return;
-      try {
-        const data = sqlite3.capi.sqlite3_js_db_export(db);
-        await writePersisted(data);
-      } catch (err) {
-        console.error('sqlite persist', err);
-      }
-    })();
-  }, 400);
+    const idle = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
+    if (typeof idle === 'function') {
+      idle(() => { void flushPersistNow(); }, { timeout: 2500 });
+    } else {
+      void flushPersistNow();
+    }
+  }, 1500);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => { void flushPersistNow(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') void flushPersistNow();
+  });
 }
 
 function migrate(database: Database) {
@@ -94,7 +112,10 @@ function migrate(database: Database) {
       UNIQUE(rootId, relativePath)
     );
     CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title COLLATE NOCASE);
+    CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS idx_songs_root ON songs(rootId);
+    CREATE INDEX IF NOT EXISTS idx_songs_recent ON songs(lastPlayedAt DESC) WHERE lastPlayedAt IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_songs_fav ON songs(favorite, title COLLATE NOCASE) WHERE favorite = 1;
     CREATE TABLE IF NOT EXISTS chords (
       id TEXT PRIMARY KEY,
       songId TEXT NOT NULL,
@@ -151,7 +172,10 @@ function migrate(database: Database) {
     'ALTER TABLE songs ADD COLUMN capo INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE songs ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE songs ADD COLUMN lastPlayedAt INTEGER',
-    'ALTER TABLE songs ADD COLUMN year INTEGER'
+    'ALTER TABLE songs ADD COLUMN year INTEGER',
+    'CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist COLLATE NOCASE)',
+    'CREATE INDEX IF NOT EXISTS idx_songs_recent ON songs(lastPlayedAt DESC) WHERE lastPlayedAt IS NOT NULL',
+    'CREATE INDEX IF NOT EXISTS idx_songs_fav ON songs(favorite, title COLLATE NOCASE) WHERE favorite = 1'
   ]) {
     try { database.exec(sql); } catch { /* already exists */ }
   }
@@ -188,6 +212,7 @@ export async function exportLibraryDbBytes(): Promise<Uint8Array> {
   await openLibraryDb();
   if (!db || !sqlite3) throw new Error('SQLite ยังไม่พร้อม');
   window.clearTimeout(persistTimer);
+  persistDirty = false;
   const data = sqlite3.capi.sqlite3_js_db_export(db);
   await writePersisted(data);
   return data;
@@ -358,6 +383,7 @@ function buildSongQuery(query: string, view: LibraryView) {
   const where: string[] = [];
   const whereBinds: (string | number)[] = [];
   let order = 'songs.title COLLATE NOCASE';
+  const orderBinds: (string | number)[] = [];
   switch (view.kind) {
     case 'recent':
       where.push('songs.lastPlayedAt IS NOT NULL');
@@ -379,14 +405,32 @@ function buildSongQuery(query: string, view: LibraryView) {
   }
   if (q) {
     const like = `%${q}%`;
+    const starts = `${q}%`;
     where.push('(lower(songs.title) LIKE ? OR lower(songs.artist) LIKE ? OR lower(songs.fileCode) LIKE ? OR lower(songs.fileName) LIKE ?)');
     whereBinds.push(like, like, like, like);
+    // Relevance: exact → starts with → ends with → artist exact → contains → shorter title.
+    // Keep view order (e.g. recent) as a secondary signal only when not searching.
+    order = `
+      CASE
+        WHEN lower(songs.title) = ? THEN 0
+        WHEN lower(songs.title) LIKE ? THEN 1
+        WHEN substr(lower(songs.title), ?) = ? THEN 2
+        WHEN lower(songs.artist) = ? THEN 3
+        WHEN lower(songs.artist) LIKE ? THEN 4
+        WHEN lower(songs.title) LIKE ? THEN 5
+        ELSE 6
+      END,
+      length(songs.title),
+      songs.title COLLATE NOCASE
+    `.replace(/\s+/g, ' ').trim();
+    orderBinds.push(q, starts, -q.length, q, q, starts, like);
   }
   return {
     from,
     where: where.length ? `WHERE ${where.join(' AND ')}` : '',
     order,
-    binds: [...fromBinds, ...whereBinds]
+    whereBinds: [...fromBinds, ...whereBinds],
+    orderBinds
   };
 }
 
@@ -394,8 +438,18 @@ export async function countSongs(query = '', view: LibraryView = ALL_VIEW): Prom
   await openLibraryDb();
   const b = buildSongQuery(query, view);
   // sqlite-wasm rejects an empty bind array for a statement without parameters.
-  return Number(requireDb().selectValue(`SELECT COUNT(*) FROM ${b.from} ${b.where}`, b.binds.length ? b.binds : undefined) ?? 0);
+  return Number(requireDb().selectValue(`SELECT COUNT(*) FROM ${b.from} ${b.where}`, b.whereBinds.length ? b.whereBinds : undefined) ?? 0);
 }
+
+/** Columns needed by list rows / recommendations (omits heavy lyric/tempo blobs). */
+const SONG_LITE_COLS = `
+  songs.id, songs.rootId, songs.relativePath, songs.fileName, songs.fileCode,
+  songs.folderPath, songs.size, songs.lastModified, songs.title, songs.artist,
+  songs.year, songs.key, songs.tempo, songs.ppq, songs.duration, songs.trackCount,
+  songs.decodeStatus, songs.decodeMessage, songs.titleManual, songs.artistManual,
+  songs.keyManual, songs.keyShift, songs.tempoPercent, songs.capo,
+  songs.favorite, songs.lastPlayedAt, songs.importedAt, songs.decodedAt
+`.replace(/\s+/g, ' ').trim();
 
 export async function searchSongs(
   query = '',
@@ -406,8 +460,25 @@ export async function searchSongs(
   await openLibraryDb();
   const b = buildSongQuery(query, view);
   const rows = requireDb().exec({
-    sql: `SELECT songs.* FROM ${b.from} ${b.where} ORDER BY ${b.order} LIMIT ? OFFSET ?`,
-    bind: [...b.binds, limit, offset],
+    sql: `SELECT ${SONG_LITE_COLS} FROM ${b.from} ${b.where} ORDER BY ${b.order} LIMIT ? OFFSET ?`,
+    bind: [...b.whereBinds, ...b.orderBinds, limit, offset],
+    rowMode: 'object',
+    returnValue: 'resultRows'
+  }) as Record<string, unknown>[];
+  return rows.map(rowToSong);
+}
+
+/** Fast indexed lookup by exact artist name (case-insensitive). */
+export async function listSongsByArtist(artist: string, limit = 24): Promise<SongRecord[]> {
+  const a = artist.trim();
+  if (!a) return [];
+  await openLibraryDb();
+  const rows = requireDb().exec({
+    sql: `SELECT ${SONG_LITE_COLS} FROM songs
+          WHERE songs.artist = ? COLLATE NOCASE
+          ORDER BY songs.lastPlayedAt DESC, songs.title COLLATE NOCASE
+          LIMIT ?`,
+    bind: [a, limit],
     rowMode: 'object',
     returnValue: 'resultRows'
   }) as Record<string, unknown>[];

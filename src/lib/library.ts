@@ -289,7 +289,13 @@ export async function editSongDetails(
   await updateSong(id, flags);
 }
 
-export async function removeSongFromLibrary(id: string) {
+export async function removeSongFromLibrary(id: string, opts?: { deleteFile?: boolean }) {
+  const song = await getSong(id);
+  if (!song) return;
+  if (opts?.deleteFile) {
+    const { deleteSongFile } = await import('./fsAccess');
+    await deleteSongFile(song.rootId, song.relativePath);
+  }
   await deleteSong(id);
 }
 

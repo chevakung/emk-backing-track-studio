@@ -11,9 +11,11 @@ export class AudioPlayer {
     if (!soundFont) throw new Error('กรุณาเลือกไฟล์ SoundFont (.sf2/.sf3) ก่อนเล่นเพลง');
     if (this.ready && this.synth && this.sequencer) {
       await this.synth.soundBankManager.addSoundBank(soundFont.slice(0), 'user-soundfont');
+      await this.unlock();
       return;
     }
     this.context = new AudioContext();
+    await this.unlock();
     await this.context.audioWorklet.addModule('/vendor/spessasynth_processor.min.js');
     this.synth = new WorkletSynthesizer(this.context);
     this.masterGain = this.context.createGain();
@@ -24,6 +26,18 @@ export class AudioPlayer {
     await this.synth.soundBankManager.addSoundBank(soundFont.slice(0), 'user-soundfont');
     this.sequencer = new Sequencer(this.synth);
     this.ready = true;
+  }
+
+  /** Resume AudioContext after a user gesture (mobile autoplay policy). Safe to call often. */
+  async unlock() {
+    try {
+      const nav = navigator as Navigator & { audioSession?: { type: string } };
+      if (nav.audioSession) nav.audioSession.type = 'playback';
+    } catch { /* Safari older */ }
+    if (!this.context) return;
+    if (this.context.state === 'suspended') {
+      try { await this.context.resume(); } catch { /* ignore */ }
+    }
   }
 
   /** Silence output without pausing transport (highlight can keep moving). */

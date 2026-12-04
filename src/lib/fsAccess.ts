@@ -1,4 +1,19 @@
-import { deleteRootHandle, getRootHandle, saveRootHandle } from './db';
+import { deleteRootHandle, getRootHandle, listRootHandles, saveRootHandle } from './db';
+
+/** Roots already granted this page session — avoids re-prompting on every song. */
+const grantedRoots = new Map<string, 'read' | 'readwrite'>();
+
+function hasGrant(rootId: string, mode: 'read' | 'readwrite') {
+  const g = grantedRoots.get(rootId);
+  if (!g) return false;
+  return mode === 'read' ? true : g === 'readwrite';
+}
+
+function markGrant(rootId: string, mode: 'read' | 'readwrite') {
+  const prev = grantedRoots.get(rootId);
+  if (mode === 'readwrite' || prev === 'readwrite') grantedRoots.set(rootId, 'readwrite');
+  else grantedRoots.set(rootId, 'read');
+}
 
 export type FsProgress = { seen: number; found: number; name: string };
 
@@ -14,27 +29,71 @@ type DirHandle = FileSystemDirectoryHandle & {
   entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
   getDirectoryHandle(name: string, opts?: { create?: boolean }): Promise<FileSystemDirectoryHandle>;
   getFileHandle(name: string, opts?: { create?: boolean }): Promise<FileSystemFileHandle>;
+  removeEntry(name: string, opts?: { recursive?: boolean }): Promise<void>;
   requestPermission?(opts: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
   queryPermission?(opts: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
 };
 
 type FileHandle = FileSystemFileHandle & {
   getFile(): Promise<File>;
+  remove?: () => Promise<void>;
   requestPermission?(opts: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
   queryPermission?(opts: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
 };
 
-async function ensurePermission(handle: FileSystemHandle, mode: 'read' | 'readwrite' = 'read'): Promise<boolean> {
+async function ensurePermission(
+  handle: FileSystemHandle,
+  mode: 'read' | 'readwrite' = 'read',
+  rootId?: string
+): Promise<boolean> {
+  if (rootId && hasGrant(rootId, mode)) return true;
   const h = handle as DirHandle;
-  if (h.queryPermission) {
-    const q = await h.queryPermission({ mode });
-    if (q === 'granted') return true;
+  try {
+    if (h.queryPermission) {
+      const q = await h.queryPermission({ mode });
+      if (q === 'granted') {
+        if (rootId) markGrant(rootId, mode);
+        return true;
+      }
+    }
+    if (h.requestPermission) {
+      const r = await h.requestPermission({ mode });
+      if (r === 'granted') {
+        if (rootId) markGrant(rootId, mode);
+        return true;
+      }
+      return false;
+    }
+  } catch {
+    return false;
   }
-  if (h.requestPermission) {
-    const r = await h.requestPermission({ mode });
-    return r === 'granted';
-  }
+  if (rootId) markGrant(rootId, mode);
   return true;
+}
+
+function isNotAllowed(err: unknown): boolean {
+  return (err as DOMException)?.name === 'NotAllowedError';
+}
+
+/**
+ * Ask for folder/file access once while a user gesture is fresh (first tap).
+ * After that, song loads reuse the session grant instead of prompting again.
+ */
+export async function warmPersistedRootPermissions(): Promise<{ ok: number; failed: number }> {
+  const rows = await listRootHandles();
+  let ok = 0;
+  let failed = 0;
+  const dirs = rows.filter((r) => r.kind === 'directory');
+  const loose = rows.filter((r) => r.kind === 'loose');
+  for (const row of [...dirs, ...loose]) {
+    if (hasGrant(row.id, 'read')) {
+      ok++;
+      continue;
+    }
+    if (await ensurePermission(row.handle, 'read', row.id)) ok++;
+    else failed++;
+  }
+  return { ok, failed };
 }
 
 export async function pickDirectory(mode: 'read' | 'readwrite' = 'read'): Promise<FileSystemDirectoryHandle | null> {
@@ -187,14 +246,62 @@ export async function scanDirectoryForEmk(
 
 export async function persistDirectoryRoot(rootId: string, handle: FileSystemDirectoryHandle) {
   await saveRootHandle(rootId, 'directory', handle);
+  markGrant(rootId, 'readwrite');
 }
 
 export async function persistLooseFileRoot(rootId: string, handle: FileSystemFileHandle) {
   await saveRootHandle(rootId, 'loose', handle);
+  markGrant(rootId, 'read');
 }
 
 export async function removePersistedRoot(rootId: string) {
   await deleteRootHandle(rootId);
+  grantedRoots.delete(rootId);
+}
+
+/** Delete the .emk on disk (needs write permission). Library row is separate. */
+export async function deleteSongFile(rootId: string, relativePath: string): Promise<void> {
+  const row = await getRootHandle(rootId);
+  if (!row) throw new Error('MISSING_ROOT');
+  if (!(await ensurePermission(row.handle, 'readwrite', rootId))) {
+    throw new Error('ต้องอนุญาตเขียนโฟลเดอร์เพื่อลบไฟล์จริง');
+  }
+
+  if (row.kind === 'loose') {
+    const h = row.handle as FileHandle;
+    if (typeof h.remove !== 'function') {
+      throw new Error('เบราว์เซอร์นี้ลบไฟล์เดี่ยวไม่ได้ — ใช้การนำเข้าโฟลเดอร์ หรือลบเฉพาะจากคลัง');
+    }
+    try {
+      await h.remove();
+    } catch (err) {
+      const name = (err as DOMException)?.name;
+      if (name === 'NotFoundError') {
+        await deleteRootHandle(rootId);
+        grantedRoots.delete(rootId);
+        return;
+      }
+      throw err;
+    }
+    await deleteRootHandle(rootId);
+    grantedRoots.delete(rootId);
+    return;
+  }
+
+  const parts = relativePath.split('/').filter(Boolean);
+  if (!parts.length) throw new Error('ไม่พบพาธไฟล์');
+  let cur = row.handle as DirHandle;
+  try {
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = (await cur.getDirectoryHandle(parts[i])) as DirHandle;
+    }
+    await cur.removeEntry(parts[parts.length - 1]);
+  } catch (err) {
+    const name = (err as DOMException)?.name;
+    if (name === 'NotFoundError') return;
+    if (name === 'NotAllowedError') throw new Error('ต้องอนุญาตเขียนโฟลเดอร์เพื่อลบไฟล์จริง');
+    throw err;
+  }
 }
 
 /** Open a file under a directory handle by relative path (e.g. "sub/a.emk"). */
@@ -215,27 +322,43 @@ export async function fileFromDirectory(dir: FileSystemDirectoryHandle, relative
   }
 }
 
-/** Open the song file from a persisted root handle. May prompt for permission. */
+/** Open the song file from a persisted root handle. May prompt for permission once per root/session. */
 export async function resolveSongFile(rootId: string, relativePath: string): Promise<File> {
   const row = await getRootHandle(rootId);
   if (!row) throw new Error('MISSING_ROOT');
-  if (!(await ensurePermission(row.handle))) throw new Error('ยังไม่ได้อนุญาตให้อ่านโฟลเดอร์นี้ — กดอนุญาตแล้วลองอีกครั้ง');
 
-  if (row.kind === 'loose') {
+  const readLoose = async () => {
     try {
       return await (row.handle as FileHandle).getFile();
-    } catch {
+    } catch (err) {
+      if (isNotAllowed(err)) throw err;
       throw new Error(`MISSING_PATH:${relativePath}`);
+    }
+  };
+  const readDir = () => fileFromDirectory(row.handle as FileSystemDirectoryHandle, relativePath);
+
+  // Fast path: already granted this session — skip permission UI.
+  if (hasGrant(rootId, 'read')) {
+    try {
+      return row.kind === 'loose' ? await readLoose() : await readDir();
+    } catch (err) {
+      if (!isNotAllowed(err)) throw err;
+      grantedRoots.delete(rootId);
     }
   }
 
-  return fileFromDirectory(row.handle as FileSystemDirectoryHandle, relativePath);
+  if (!(await ensurePermission(row.handle, 'read', rootId))) {
+    throw new Error('ยังไม่ได้อนุญาตให้อ่านโฟลเดอร์นี้ — แตะหน้าจอแล้วกดอนุญาตครั้งเดียวต่อโฟลเดอร์');
+  }
+
+  if (row.kind === 'loose') return readLoose();
+  return readDir();
 }
 
 export async function getDirectoryRootHandle(rootId: string): Promise<FileSystemDirectoryHandle | null> {
   const row = await getRootHandle(rootId);
   if (!row || row.kind !== 'directory') return null;
-  if (!(await ensurePermission(row.handle, 'readwrite'))) {
+  if (!(await ensurePermission(row.handle, 'readwrite', rootId))) {
     throw new Error('ต้องอนุญาตเขียนโฟลเดอร์เพื่อนำเข้าแพ็ก');
   }
   return row.handle as FileSystemDirectoryHandle;
