@@ -44,6 +44,18 @@ function saveProfile(p: RecommendProfile) {
   } catch { /* quota */ }
 }
 
+/** Restore a recommend profile from backup (overwrites localStorage). */
+export function restoreRecommendProfile(p: RecommendProfile) {
+  saveProfile({
+    artists: p.artists ?? {},
+    years: p.years ?? {},
+    keys: p.keys ?? {},
+    pairs: p.pairs ?? {},
+    plays: p.plays ?? {},
+    lastSongId: p.lastSongId
+  });
+}
+
 function bump(map: Record<string, number>, key: string, by = 1) {
   if (!key) return;
   map[key] = (map[key] ?? 0) + by;
@@ -183,7 +195,7 @@ export async function buildRecommendations(opts: {
   excludeIds?: Iterable<string>;
   limit?: number;
 }): Promise<RecommendResult> {
-  const limit = opts.limit ?? 16;
+  const limit = opts.limit ?? 20;
   const exclude = new Set(opts.excludeIds ?? []);
   if (opts.currentId) exclude.add(opts.currentId);
   const profile = loadRecommendProfile();
@@ -203,19 +215,50 @@ export async function buildRecommendations(opts: {
   };
 
   const recentRows = await searchSongs('', 0, 50, { kind: 'recent' });
+  const favoriteRows = await searchSongs('', 0, 80, { kind: 'favorites' });
+  const playlistRows = await searchSongs('', 0, 80, { kind: 'playlists' });
   add(recentRows);
-  add(await searchSongs('', 0, 30, { kind: 'favorites' }));
+  add(favoriteRows);
+  add(playlistRows);
 
   // Same artist as the song that is / was playing.
   const seedArtist = seed?.artist ? normArtist(seed.artist) : '';
   if (seedArtist) add(await searchSongs(seed.artist.trim(), 0, 40, { kind: 'all' }));
+
+  // Artists from favorites + playlists → other songs by those artists.
+  const tasteOwned = new Set<string>();
+  const tasteArtistHits = new Map<string, { label: string; weight: number }>();
+  const bumpTasteArtist = (raw: string, by: number) => {
+    const key = normArtist(raw);
+    if (!key) return;
+    const cur = tasteArtistHits.get(key);
+    if (cur) cur.weight += by;
+    else tasteArtistHits.set(key, { label: raw.trim(), weight: by });
+  };
+  for (const s of favoriteRows) {
+    tasteOwned.add(s.id);
+    bumpTasteArtist(s.artist, 3);
+  }
+  for (const s of playlistRows) {
+    tasteOwned.add(s.id);
+    bumpTasteArtist(s.artist, 2);
+  }
+
+  const tasteArtists = [...tasteArtistHits.entries()]
+    .sort((a, b) => b[1].weight - a[1].weight)
+    .slice(0, 8);
+
+  for (const [key, { label }] of tasteArtists) {
+    if (key === seedArtist) continue;
+    add(await searchSongs(label, 0, 20, { kind: 'all' }));
+  }
 
   // Artists the user plays often (for variety when seed artist pool is thin).
   const topArtists = Object.entries(profile.artists)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 4)
     .map(([a]) => a)
-    .filter((a) => a && a !== seedArtist);
+    .filter((a) => a && a !== seedArtist && !tasteArtistHits.has(a));
   for (const a of topArtists) add(await searchSongs(a, 0, 15, { kind: 'all' }));
 
   // Songs often played after this one (or the previous one).
@@ -256,6 +299,32 @@ export async function buildRecommendations(opts: {
       .sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))
     : [];
 
+  // A few songs already in favorites / playlists — capped so they compete with other signals.
+  const fromOwnedTaste = [...tasteOwned]
+    .map((id) => pool.get(id))
+    .filter((s): s is SongRecord => Boolean(s && !exclude.has(s.id)))
+    .sort((a, b) => {
+      const fa = a.favorite ? 1 : 0;
+      const fb = b.favorite ? 1 : 0;
+      if (fb !== fa) return fb - fa;
+      return (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0);
+    });
+
+  // Same artists as favorites/playlists, but other songs (not already in those lists).
+  const tasteArtistKeys = new Set(tasteArtists.map(([k]) => k));
+  const fromTasteArtists = all
+    .filter((s) => {
+      if (tasteOwned.has(s.id)) return false;
+      const a = normArtist(s.artist);
+      return Boolean(a && tasteArtistKeys.has(a));
+    })
+    .sort((a, b) => {
+      const wa = tasteArtistHits.get(normArtist(a.artist))?.weight ?? 0;
+      const wb = tasteArtistHits.get(normArtist(b.artist))?.weight ?? 0;
+      if (wb !== wa) return wb - wa;
+      return (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0);
+    });
+
   const similar = seed
     ? all
       .map((s) => ({ s, score: similarityScore(s, seed) }))
@@ -295,14 +364,17 @@ export async function buildRecommendations(opts: {
     }
   }
 
-  // Mix: follow-ons, same artist, frequent replays, recent, similar — round-robin.
+  // Mix buckets round-robin — fav/playlist compete equally with now-playing artist, recent, etc.
+  const slot = Math.max(8, Math.ceil(limit / 2));
   const forYou = interleave(
     [
-      takeUnique(followOns, exclude, 10),
-      takeUnique(sameArtist, exclude, 10),
-      takeUnique(frequent, exclude, 10),
-      takeUnique(recent, exclude, 10),
-      takeUnique(similar, exclude, 10)
+      takeUnique(sameArtist, exclude, slot),
+      takeUnique(fromOwnedTaste, exclude, slot),
+      takeUnique(fromTasteArtists, exclude, slot),
+      takeUnique(followOns, exclude, slot),
+      takeUnique(recent, exclude, slot),
+      takeUnique(frequent, exclude, slot),
+      takeUnique(similar, exclude, slot)
     ],
     limit,
     exclude

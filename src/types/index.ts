@@ -86,6 +86,7 @@ export interface Playlist {
 
 export type LibraryView =
   | { kind: 'all' }
+  | { kind: 'queue' }
   | { kind: 'recent' }
   | { kind: 'favorites' }
   | { kind: 'playlists' }

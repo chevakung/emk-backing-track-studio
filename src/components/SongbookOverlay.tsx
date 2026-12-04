@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
-import { ChevronDown, Crosshair, Drum, Guitar, Maximize2, Music4, Pause, Play, SlidersHorizontal, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  ChevronDown, Crosshair, Drum, Guitar, Maximize2, Music4, Pause, Play,
+  SlidersHorizontal, Volume2, VolumeX, X
+} from 'lucide-react';
 import { transposeChord } from '../lib/chords';
 import { isDecorativeLyricLine } from '../lib/lyrics';
 import { buildSongbookLines } from '../lib/songbookLines';
@@ -10,7 +13,6 @@ export type SongbookMuteKey = 'drums' | 'bass' | 'guitar' | 'other';
 
 interface Props {
   open: boolean;
-  /** When the queue advances, reset scroll/follow to the intro of this song. */
   songId: string;
   title: string;
   artist?: string;
@@ -23,13 +25,11 @@ interface Props {
   fallbackLines?: string[];
   playing: boolean;
   muted: boolean;
-  /** Live group mutes (true = silenced). */
   groupMute: Record<SongbookMuteKey, boolean>;
   onClose: () => void;
   onTogglePlay: () => void;
   onToggleMute: () => void;
   onToggleGroup: (key: SongbookMuteKey) => void;
-  /** Seek to tick and start playback. */
   onSeekPlay: (tick: number) => void;
 }
 
@@ -79,7 +79,7 @@ export function SongbookOverlay({
         kind: 'lyric' as const,
         start: i,
         end: i + 1,
-        syllables: [{ text, start: i, end: i + 1, chord: undefined as string | undefined }]
+        syllables: [{ text, start: i, end: i + 1, chord: undefined as string | undefined, chordId: undefined as string | undefined }]
       }));
   }, [events, chords, ppq, endTick, fallbackLines]);
 
@@ -96,7 +96,6 @@ export function SongbookOverlay({
     setGroupsOpen(false);
   }, [open, hasChords]);
 
-  // Next queue song (or any song swap): jump back to intro and resume follow.
   useEffect(() => {
     if (!open) return;
     userScrolling.current = false;
@@ -159,8 +158,6 @@ export function SongbookOverlay({
               onClick={() => setGroupsOpen((v) => !v)}
               aria-label="กลุ่มเสียงแทร็ก"
               aria-expanded={groupsOpen}
-              aria-haspopup="menu"
-              title="เปิด/ปิดกลุ่มเสียง"
             >
               <SlidersHorizontal size={18} />
               <ChevronDown size={12} className="sb-caret" />
@@ -194,7 +191,6 @@ export function SongbookOverlay({
             onClick={() => { userScrolling.current = false; setFollow(true); }}
             aria-label="ตามเพลง"
             aria-pressed={follow}
-            title="เลื่อนตามไฮไลต์"
             disabled={!hasChords && !events.length}
           >
             <Crosshair size={18} />
@@ -262,7 +258,7 @@ export function SongbookOverlay({
                           ) : null}
                           <span
                             className="sb-text"
-                            style={{ '--wipe': `${(wipe * 100).toFixed(1)}%` } as CSSProperties}
+                            style={{ '--wipe': `${(wipe * 100).toFixed(1)}%` } as CSSProperties }
                           >
                             {s.text}
                           </span>
@@ -274,14 +270,13 @@ export function SongbookOverlay({
               </button>
             );
           })}
-          {!lines.length && <p className="sb-empty">ไม่มีเนื้อเพลงในไฟล์นี้</p>}
+          <div className="sb-end-pad" aria-hidden="true" />
         </div>
       </div>
     </div>
   );
 }
 
-/** Compact trigger for the stage toolbar. */
 export function SongbookOpenButton({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
   return (
     <button type="button" className="heart lg" onClick={onClick} disabled={disabled} aria-label="ดูเนื้อและคอร์ดเต็มจอ" title="เนื้อ + คอร์ดเต็มจอ">

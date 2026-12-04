@@ -85,7 +85,14 @@ export async function pickSongPackFiles(): Promise<File[]> {
   }
 }
 
-export async function saveBytesWithPicker(bytes: Uint8Array, suggestedName: string): Promise<boolean> {
+export async function saveBytesWithPicker(
+  bytes: Uint8Array,
+  suggestedName: string,
+  opts?: { description?: string; extensions?: string[] }
+): Promise<boolean> {
+  const exts = opts?.extensions ?? ['.emkpack'];
+  const description = opts?.description ?? 'EMK Pack';
+  const accept: Record<string, string[]> = { 'application/zip': exts, 'application/octet-stream': exts };
   const show = (window as unknown as {
     showSaveFilePicker?: (o?: object) => Promise<FileSystemFileHandle>;
   }).showSaveFilePicker;
@@ -93,7 +100,7 @@ export async function saveBytesWithPicker(bytes: Uint8Array, suggestedName: stri
     try {
       const handle = await show({
         suggestedName,
-        types: [{ description: 'EMK Pack', accept: { 'application/zip': ['.emkpack'] } }]
+        types: [{ description, accept }]
       });
       const writable = await handle.createWritable();
       await writable.write(bytes);
@@ -113,6 +120,29 @@ export async function saveBytesWithPicker(bytes: Uint8Array, suggestedName: stri
   a.click();
   URL.revokeObjectURL(url);
   return true;
+}
+
+/** Pick one studio backup (.emkstudio) file. */
+export async function pickStudioBackupFile(): Promise<File | null> {
+  const show = (window as unknown as {
+    showOpenFilePicker: (o?: object) => Promise<FileSystemFileHandle[]>;
+  }).showOpenFilePicker;
+  try {
+    const handles = await show({
+      multiple: false,
+      excludeAcceptAllOption: false,
+      types: [{
+        description: 'EMK Studio Backup',
+        accept: { 'application/zip': ['.emkstudio'], 'application/octet-stream': ['.emkstudio'] }
+      }]
+    });
+    const h = handles[0];
+    if (!h) return null;
+    return h.getFile();
+  } catch (err) {
+    if ((err as DOMException)?.name === 'AbortError') return null;
+    throw err;
+  }
 }
 
 export interface ScannedEmk {
@@ -171,21 +201,32 @@ export async function removePersistedRoot(rootId: string) {
 export async function fileFromDirectory(dir: FileSystemDirectoryHandle, relativePath: string): Promise<File> {
   const parts = relativePath.split('/').filter(Boolean);
   let cur = dir as DirHandle;
-  for (let i = 0; i < parts.length - 1; i++) {
-    cur = (await cur.getDirectoryHandle(parts[i])) as DirHandle;
+  try {
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = (await cur.getDirectoryHandle(parts[i])) as DirHandle;
+    }
+    return (await cur.getFileHandle(parts[parts.length - 1])).getFile();
+  } catch (err) {
+    const name = (err as DOMException)?.name;
+    if (name === 'NotFoundError' || name === 'TypeMismatchError') {
+      throw new Error(`MISSING_PATH:${relativePath}`);
+    }
+    throw err;
   }
-  return (await cur.getFileHandle(parts[parts.length - 1])).getFile();
 }
 
 /** Open the song file from a persisted root handle. May prompt for permission. */
 export async function resolveSongFile(rootId: string, relativePath: string): Promise<File> {
   const row = await getRootHandle(rootId);
-  if (!row) throw new Error('ไม่พบโฟลเดอร์ที่ผูกไว้ ลองเพิ่มโฟลเดอร์อีกครั้ง');
-  if (!(await ensurePermission(row.handle))) throw new Error('ยังไม่ได้อนุญาตให้อ่านโฟลเดอร์นี้');
+  if (!row) throw new Error('MISSING_ROOT');
+  if (!(await ensurePermission(row.handle))) throw new Error('ยังไม่ได้อนุญาตให้อ่านโฟลเดอร์นี้ — กดอนุญาตแล้วลองอีกครั้ง');
 
   if (row.kind === 'loose') {
-    const file = await (row.handle as FileHandle).getFile();
-    return file;
+    try {
+      return await (row.handle as FileHandle).getFile();
+    } catch {
+      throw new Error(`MISSING_PATH:${relativePath}`);
+    }
   }
 
   return fileFromDirectory(row.handle as FileSystemDirectoryHandle, relativePath);

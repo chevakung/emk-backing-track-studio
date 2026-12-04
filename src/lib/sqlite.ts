@@ -183,6 +183,28 @@ export async function openLibraryDb() {
   return ready;
 }
 
+/** Flush pending writes and return a snapshot of the OPFS library database. */
+export async function exportLibraryDbBytes(): Promise<Uint8Array> {
+  await openLibraryDb();
+  if (!db || !sqlite3) throw new Error('SQLite ยังไม่พร้อม');
+  window.clearTimeout(persistTimer);
+  const data = sqlite3.capi.sqlite3_js_db_export(db);
+  await writePersisted(data);
+  return data;
+}
+
+/** Replace the on-disk library DB and reopen (used by studio backup restore). */
+export async function replaceLibraryFromBytes(bytes: Uint8Array): Promise<void> {
+  window.clearTimeout(persistTimer);
+  if (db) {
+    try { db.close(); } catch { /* ignore */ }
+  }
+  db = null;
+  ready = null;
+  await writePersisted(bytes);
+  await openLibraryDb();
+}
+
 function requireDb(): Database {
   if (!db) throw new Error('SQLite ยังไม่พร้อม');
   return db;

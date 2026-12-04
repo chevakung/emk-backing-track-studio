@@ -6,6 +6,8 @@ export interface Syllable {
   start: number;
   end: number;
   chord?: string;
+  /** Source ChordRecord.id when pinned from library chords. */
+  chordId?: string;
 }
 
 export interface LyricLine {
@@ -147,9 +149,9 @@ export function buildSongbookLines(
     }
     const room = (symbol: string) => Math.ceil(symbol.length * 0.8) + 1;
 
-    const placed: { at: number; symbol: string; carried: boolean }[] = [];
+    const placed: { at: number; symbol: string; chordId: string; carried: boolean }[] = [];
     const held = [...chords].reverse().find((c) => c.tick <= line.start);
-    if (held) placed.push({ at: 0, symbol: held.symbol, carried: true });
+    if (held) placed.push({ at: 0, symbol: held.symbol, chordId: held.id, carried: true });
     for (const c of chords) {
       if (c.tick <= line.start || c.tick >= line.end) continue;
       const prev = placed[placed.length - 1];
@@ -167,9 +169,12 @@ export function buildSongbookLines(
           if (at >= line.syllables.length) continue;
         }
       }
-      placed.push({ at, symbol: c.symbol, carried: false });
+      placed.push({ at, symbol: c.symbol, chordId: c.id, carried: false });
     }
-    for (const p of placed) line.syllables[p.at].chord = p.symbol;
+    for (const p of placed) {
+      line.syllables[p.at].chord = p.symbol;
+      line.syllables[p.at].chordId = p.chordId;
+    }
   }
   return lines;
 }
