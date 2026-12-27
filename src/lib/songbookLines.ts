@@ -118,15 +118,22 @@ export function buildSongbookLines(
     line.end = line.syllables[line.syllables.length - 1].end;
   });
 
+  // Lyrics mark changes only. Instrumental bars still need a held shape on each downbeat.
+  const changes = chords.filter((c,i) => i === 0 || c.symbol !== chords[i-1].symbol);
   const lines: SongbookLine[] = [];
   const firstChord = chords[0]?.tick ?? 0;
   const addSection = (label: string, start: number, end: number, explicit = false) => {
     if (end <= start || !chords.length) return;
-    const list = chordsBetween(chords, start, end);
-    if (!list.length) return;
+    const first = measureAt(start, ppq, meters);
     // Avoid inserting charts into short breaths between sung lines.
-    if (!explicit && end - start < measureAt(start, ppq, meters).length &&
-        !list.some(c => c.tick > start)) return;
+    if (!explicit && end - start < first.length &&
+        !changes.some(c => c.tick >= start && c.tick < end)) return;
+    // The final sung syllable may end just before the next downbeat. A held
+    // lyric chord in that tail is not another instrumental measure.
+    if (!explicit && first.boundary - start < first.length && first.boundary < end &&
+        !changes.some(c => c.tick >= start && c.tick < first.boundary)) start = first.boundary;
+    const list = chordsBetween(changes, start, end);
+    if (!list.length) return;
     let index = 0;
     let from = start;
     let steps: InstrumentalLine['chords'] = [];
@@ -171,7 +178,7 @@ export function buildSongbookLines(
 
   for (const line of lines) {
     if (line.kind !== 'lyric') continue;
-    const cues = chordsBetween(chords, line.start, line.end);
+    const cues = changes.filter(c => c.tick >= line.start && c.tick < line.end);
     const syllables = line.syllables;
     let previous: Syllable | undefined;
     let anchor = 0;

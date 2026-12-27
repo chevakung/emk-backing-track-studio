@@ -3,7 +3,11 @@ import { secondsToTicks } from './timing';
 import type { ChordRecord, SongRecord } from '../types';
 
 /** Bump when the analysis changes, so stored auto chords are analysed again. */
-export const CHORD_ANALYSIS_VERSION = 3;
+export const CHORD_ANALYSIS_VERSION = 4;
+
+export function needsChordAnalysis(rows: ChordRecord[]) {
+  return !rows.length || rows.some(c => c.source === 'auto' && (c.version ?? 0) < CHORD_ANALYSIS_VERSION);
+}
 
 const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 /** Flat spelling for the same pitch classes (used when preferring flats in display). */
@@ -81,10 +85,11 @@ function identify(notes: Tone[], start: number, end: number, ppq: number) {
         second = score;
         score = candidate;
         symbol = names[root] + suffix;
-        // Only show a slash when a sustained low inversion supports a complete upper voicing.
+        // Propose a low chord tone only when separated from upper voices.
+        // Verify its continuity across beats before emitting a songbook cue.
         if (lowest < 52 && root !== bass && intervals.includes((bass - root + 12) % 12) &&
-            notes.some(n => n.pitch === lowest && n.end - n.start >= 1.5 * ppq) &&
-            notes.some(n => n.pitch >= lowest + 12 && n.pitch % 12 === bass && n.end > start)) {
+            notes.some(n => n.pitch === lowest && n.end - start >= .75 * ppq) &&
+            notes.some(n => n.pitch >= lowest + 7 && n.end > start)) {
           symbol += '/' + names[bass];
         }
       } else second = Math.max(second, candidate);
@@ -96,7 +101,91 @@ function identify(notes: Tone[], start: number, end: number, ppq: number) {
   return { symbol, confidence: Number(confidence.toFixed(3)) };
 }
 
-export function analyzeChords(midiBytes: ArrayBuffer, songId: string): ChordRecord[] {
+type Evidence = {
+  tick: number; symbol: string; confidence: number;
+  beat: number; bar: number; structural: boolean;
+  block: boolean; lowBass: boolean; supportedUntil: number; bassUntil: number;
+};
+
+// Assess the sounding notes, not the gap to the next cue. Silence after a short
+// fill should not turn it into several beats of harmonic evidence.
+function evidence(notes: Tone[], tick: number, beat: number, bar: number, origin: number) {
+  const ends = new Map<number, number>();
+  const attack = new Set<number>();
+  let lowBass = false, lowest = Infinity, bassUntil = tick;
+  for (const n of notes) {
+    if (n.end <= tick) continue;
+    if (n.pitch < lowest && n.start <= tick + beat / 8) {
+      lowest = n.pitch;
+      bassUntil = n.end;
+    }
+    const pc = n.pitch % 12;
+    ends.set(pc, Math.max(ends.get(pc) ?? tick, n.end));
+    if (Math.abs(n.start - tick) <= beat / 8 && n.end - tick >= beat * .4) {
+      attack.add(pc);
+      if (n.pitch < 52) lowBass = true;
+    }
+  }
+  const phase = (tick - origin) % bar;
+  const structural = Math.min(phase, Math.abs(phase - bar / 2), bar - phase) <= beat / 8;
+  return { beat, bar, structural, block: attack.size >= 3, lowBass, bassUntil,
+    supportedUntil: [...ends.values()].sort((a,b) => b-a)[2] ?? tick };
+}
+
+function songbookHarmony(candidates: Evidence[]) {
+  // A brief colour next to the same underlying triad is usually a fill.
+  // Keep the exact symbol when it is sustained or is the only voicing.
+  const base = (name: string) => name.replace(/(?:maj7|7|sus[24])$/, '');
+  const span = (c: Evidence, next?: Evidence) => Math.min(c.supportedUntil, next?.tick ?? Infinity) - c.tick;
+  // A stable inversion can define the voicing. A sequence of different
+  // bass notes under one shape usually belongs to the bass player.
+  const voiced = candidates.map((c, i) => {
+    const [shape, bass] = c.symbol.split('/');
+    if (!bass) return c;
+    const duration = Math.min(span(c, candidates[i+1]), c.bassUntil - c.tick);
+    const neighbors = [candidates[i-1], candidates[i+1]].filter(n =>
+      n && n.symbol.split('/')[0] === shape && Math.abs(n.tick - c.tick) <= c.bar);
+    const walking = neighbors.length > 0 && duration < c.bar &&
+      (!c.block || neighbors.length === 2 || neighbors.some(n => n.symbol.includes('/')));
+    const stable = duration >= Math.min(1.5 * c.beat, c.bar / 2) &&
+      (c.structural || duration >= c.bar / 2) && c.confidence >= .7;
+    return stable && !walking ? c : { ...c, symbol: shape };
+  });
+  const runs: Evidence[] = [];
+  for (const [i, c] of voiced.entries()) {
+    const before = voiced[i-1], after = voiced[i+1];
+    const simple = base(c.symbol);
+    const adjacent = (other?: Evidence) => other && (other === before || other.tick - c.tick <= c.bar) &&
+      (other.symbol === simple || (other.symbol !== c.symbol && c.symbol.endsWith('7') &&
+        other.symbol.endsWith('7') && base(other.symbol) === simple));
+    const short = span(c, after) < Math.min(c.bar / 2, c.beat * 1.25);
+    const symbol = short && (adjacent(before) || adjacent(after)) ? simple : c.symbol;
+    const last = runs.at(-1);
+    if (last?.symbol === symbol) last.supportedUntil = Math.max(last.supportedUntil, c.supportedUntil);
+    else runs.push({ ...c, symbol });
+  }
+
+  // Prefer a whole or half bar. For faster changes require a clear new attack,
+  // reliable pitch coverage and enough duration. Allow real syncopated changes
+  // at their original tick, without quantizing or imposing a fixed chord count.
+  const kept: Evidence[] = [];
+  for (const [i, c] of runs.entries()) {
+    const prev = kept.at(-1), next = runs[i+1];
+    if (prev?.symbol === c.symbol) continue;
+    const duration = span(c, next);
+    const beats = duration / c.beat;
+    const returns = prev && next?.symbol === prev.symbol;
+    const stable = duration >= c.bar / 2 || beats >= 1.5;
+    const clear = c.block && c.confidence >= .8;
+    const fast = clear && (beats >= .75 || (beats >= .4 && (c.lowBass || !prev))) &&
+      (!returns || (c.lowBass && beats >= .75));
+    const accent = c.structural && beats >= .75 && c.confidence >= .7 && !returns;
+    if (!prev || stable || fast || accent) kept.push(c);
+  }
+  return kept;
+}
+
+export function analyzeChords(midiBytes: ArrayBuffer, songId: string, mode: 'songbook' | 'detailed' = 'songbook'): ChordRecord[] {
   const midi = new Midi(midiBytes.slice(0));
   const notes: Tone[] = [];
   for (const track of midi.tracks) {
@@ -109,7 +198,7 @@ export function analyzeChords(midiBytes: ArrayBuffer, songId: string): ChordReco
     }
   }
   notes.sort((a, b) => a.start - b.start);
-  const output: ChordRecord[] = [];
+  const candidates: Evidence[] = [];
   const ppq = midi.header.ppq || 480;
   const meters = midi.header.timeSignatures;
   let meter = -1, index = 0;
@@ -138,27 +227,50 @@ export function analyzeChords(midiBytes: ArrayBuffer, songId: string): ChordReco
     const attacks = active.filter(n => n.start >= start);
     const passing = attacks.length === 1 && attacks[0].end - attacks[0].start <= beat &&
       new Set(active.filter(n => n.start < start && n.end >= end).map(n => n.pitch % 12)).size >= 3;
-    const keepPrevious = output.length > 0 && (!attacks.length || passing);
+    const keepPrevious = candidates.length > 0 && (!attacks.length || passing);
+    let brokenUntil = 0;
     let result = keepPrevious ? undefined : identify(active, start, end, ppq);
     // Broken chords can span two beats. Don't borrow a new block chord or cross a bar.
     const bar = ppq * 4 * count / unit;
     const nextBar = origin + (Math.floor((start - origin) / bar) + 1) * bar;
+    // If the accompaniment itself holds a complete voicing, short upper notes
+    // must not obscure it or inherit the backing notes' longer duration.
+    if (mode === 'songbook' && !keepPrevious) {
+      const hold = Math.min(beat * 1.5, bar / 2);
+      const sustained = active.filter(n => n.start <= start + beat / 8 && n.end >= start + hold);
+      const backing = sustained.length >= 3 && identify(sustained, start, start + hold, ppq);
+      if (backing) {
+        const unchanged = sustained.every(n => n.start < start);
+        if (unchanged && candidates.length) result = undefined;
+        else result = backing;
+      }
+    }
     const limit = Math.min(end + beat, nextBar, meters[meter + 1]?.ticks ?? Infinity);
     if (!keepPrevious && !result && new Set(active.map(n => n.pitch % 12)).size === 2 && limit > end) {
       const following: Tone[] = [];
       for (let i = index; i < notes.length && notes[i].start < limit; i++) following.push(notes[i]);
       if (following.length && new Set(following.map(n => n.pitch % 12)).size < 3) {
         result = identify(active.concat(following), start, limit, ppq);
+        if (result) brokenUntil = Math.min(limit, Math.max(...following.map(n => n.end)));
       }
     }
-    if (result && output.at(-1)?.symbol !== result.symbol) {
-      output.push({ id: crypto.randomUUID(), songId, tick: start, ...result,
-        source: 'auto', version: CHORD_ANALYSIS_VERSION });
+    if (result) {
+      const support = evidence(active, start, beat, bar, origin);
+      support.supportedUntil = Math.max(support.supportedUntil, brokenUntil);
+      const prev = candidates.at(-1);
+      if (prev?.symbol === result.symbol) {
+        prev.supportedUntil = Math.max(prev.supportedUntil, support.supportedUntil);
+        if (start <= prev.bassUntil + beat / 8) prev.bassUntil = Math.max(prev.bassUntil, support.bassUntil);
+      } else candidates.push({ tick: start, ...result, ...support });
     }
     active = active.filter(n => n.end > end);
     start = end;
   }
-  return output;
+  const changes = mode === 'detailed' ? candidates : songbookHarmony(candidates);
+  return changes.map(({tick, symbol, confidence}) => ({
+    id: crypto.randomUUID(), songId, tick, symbol, confidence,
+    source: 'auto', version: CHORD_ANALYSIS_VERSION
+  }));
 }
 
 /** Resolve simultaneous cues for playback without deleting the underlying records. */
@@ -199,6 +311,18 @@ export function transposeChord(symbol: string, semitones: number): string {
     return preferFlat.has(out) ? flatNames[out] : names[out];
   };
   if (!/^[A-G]/.test(symbol)) return symbol;
-  return symbol.replace(/^[A-G][#b]?/, shift)
-    .replace(/\/([A-G][#b]?)$/, (_, bass: string) => '/' + shift(bass));
+  if (symbol.includes('/') && semitones % 12 === 0) return symbol;
+  const moved = symbol.replace(/^[A-G][#b]?/, shift);
+  return moved.replace(/\/([A-G][#b]?)$/, (_, bass: string) => {
+    const note = shift(bass);
+    const root = moved.match(/^[A-G][#b]?/)![0];
+    // Spell thirds and fifths by chord degree (D/F# + 2 = E/G#, not E/Ab).
+    const interval = (rootIndex[note] - rootIndex[root] + 12) % 12;
+    const degree = interval === 3 || interval === 4 ? 2 : interval === 7 ? 4 : 0;
+    if (!degree) return '/' + note;
+    const letters = 'CDEFGAB';
+    const letter = letters[(letters.indexOf(root[0]) + degree) % 7];
+    const pc = rootIndex[note];
+    return '/' + ([names[pc], flatNames[pc]].find(n => n[0] === letter) ?? note);
+  });
 }

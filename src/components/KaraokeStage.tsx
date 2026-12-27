@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { isDecorativeLyricLine } from '../lib/lyrics';
+import { chordCue } from '../lib/chordCue';
 import { transposeChord } from '../lib/chords';
 import { buildSongbookLines, type SongbookLine } from '../lib/songbookLines';
 import type { ChordRecord, LyricEvent, MeterPoint } from '../types';
@@ -10,6 +11,7 @@ interface Props {
   chords: ChordRecord[];
   tick: number;
   diagramOpen?: boolean;
+  cue?: ReturnType<typeof chordCue>;
   onChord?: (symbol: string) => void;
   ppq: number;
   meters?: MeterPoint[];
@@ -73,7 +75,7 @@ function stageRows(lines: SongbookLine[], width: number, font: number, shift: nu
   return rows;
 }
 
-export function KaraokeStage({ events, chords, tick, ppq, meters, endTick, keyShift, fallbackLines, onChord, diagramOpen }: Props) {
+export function KaraokeStage({ events, chords, tick, ppq, meters, endTick, keyShift, fallbackLines, onChord, diagramOpen, cue }: Props) {
   const stage = useRef<HTMLDivElement>(null);
   const [space, setSpace] = useState({ width: 0, font: 0 });
   useMeasure(() => {
@@ -111,7 +113,8 @@ export function KaraokeStage({ events, chords, tick, ppq, meters, endTick, keySh
     if (lines[i].start <= tick) active = i;
     else break;
   }
-  const started = lines[active].start <= tick;
+  const started = lines[active].start <= tick && tick < endTick;
+  const current = (cue ?? chordCue(chords, tick, endTick, ppq, keyShift, meters)).current;
   // Even lines live on the top row, odd lines on the bottom row; the other row shows what comes next.
   const rowLines = [0, 1].map((row) => (active % 2 === row ? active : active + 1));
 
@@ -132,7 +135,7 @@ export function KaraokeStage({ events, chords, tick, ppq, meters, endTick, keySh
                 <span className="k-chart-chords">
                   {line.chords.map((c, i) => {
                     const next = line.chords[i + 1];
-                    const now = isActive && c.tick <= tick && (!next || next.tick > tick);
+                    const now = isActive && c.symbol === current?.symbol && c.tick <= tick && (!next || next.tick > tick);
                     const past = done || (isActive && !!next && next.tick <= tick);
                     return (
                       <span className="k-step" key={i}>
@@ -151,7 +154,7 @@ export function KaraokeStage({ events, chords, tick, ppq, meters, endTick, keySh
                   return (
                     <span className="k-syl" key={i}>
                       {s.chord && (
-                        <button type="button" onClick={() => onChord?.(s.chord!)} className={`k-chord${(s.chordTick ?? s.start) <= tick && tick < (s.chordEnd ?? Infinity) && isActive ? ' hit' : ''}`}>
+                        <button type="button" onClick={() => onChord?.(s.chord!)} className={`k-chord${s.chord === current?.symbol && (s.chordTick ?? s.start) <= tick && tick < (s.chordEnd ?? Infinity) && isActive ? ' hit' : ''}`}>
                           {transposeChord(s.chord, keyShift)}
                         </button>
                       )}

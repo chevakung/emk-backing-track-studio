@@ -6,11 +6,13 @@ interface Props {
   title: string;
   current: ChordRecord[];
   generated: ChordRecord[];
+  detailed: boolean;
+  onDetail: (enabled: boolean) => void;
   onCancel: () => void;
   onApply: (mode: AnalysisMode) => void;
 }
 
-export function ChordAnalysisDialog({ title, current, generated, onCancel, onApply }: Props) {
+export function ChordAnalysisDialog({ title, current, generated, detailed, onDetail, onCancel, onApply }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [mode, setMode] = useState<AnalysisMode>('keep');
   const { protectedRows, inserts } = planChordAnalysis(current, generated, mode);
@@ -36,6 +38,10 @@ export function ChordAnalysisDialog({ title, current, generated, onCancel, onApp
       <label>
         <input type="radio" name="analysis-mode" value="all" checked={!keep} onChange={() => setMode('all')} />
         วิเคราะห์ใหม่ทั้งหมด
+      </label>
+      <label>
+        <input type="checkbox" checked={detailed} onChange={e => onDetail(e.target.checked)} />
+        แบบละเอียด · รวมคอร์ดสั้นและคอร์ดเสริม
       </label>
       <span role="status" className={keep ? '' : 'analysis-warning'}>
         {keep

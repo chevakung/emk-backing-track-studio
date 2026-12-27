@@ -5,7 +5,7 @@ const open: Record<string, [string, string]> = {
   Amaj7: ['x02120','002130'], Cmaj7: ['x32000','032000'],
   D: ['xx0232','000132'], Dm: ['xx0231','000231'], D7: ['xx0212','000213'],
   Dsus4: ['xx0233','000134'], Dsus2: ['xx0230','000130'], 'D/F#': ['2x0232','100243'],
-  E: ['022100','023100'], Em: ['022000','023000'], E7: ['020100','020100'],
+  'E/G#': ['422100','423100'], E: ['022100','023100'], Em: ['022000','023000'], E7: ['020100','020100'],
   Em7: ['020000','020000'], Esus4: ['022200','012300'], Fmaj7: ['xx3210','003210'],
   G: ['320003','210003'], G7: ['320001','320001'], 'G/B': ['x20003','020003'],
   A: ['x02220','001230'], Am: ['x02210','002310'], A7: ['x02020','001020'],
@@ -49,7 +49,7 @@ export function gripFor(shape: string) {
   const fingers = [...pattern[1]].map(Number);
   const pitches = frets.flatMap((f,i) => f < 0 ? [] : [tuning[i]+f]);
   const actual = new Set(pitches.map(p => (p - pc + 12) % 12));
-  if (Math.min(...pitches) % 12 !== roots.indexOf(bass) ||
+  if (Math.min(...pitches) % 12 !== roots.indexOf(bass === 'G#' ? 'Ab' : bass) ||
       actual.size !== intervals[quality].length || !intervals[quality].every(p => actual.has(p))) return;
   if (frets.some((f,i) => (f > 0) !== (fingers[i] > 0))) return;
   const contacts = [1,2,3,4].flatMap(finger => {

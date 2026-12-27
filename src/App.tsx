@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { loadSoundFont, saveSoundFont } from './lib/db';
 import { decodeEmk } from './lib/emk';
-import { analyzeChords, chordsForDisplay, CHORD_ANALYSIS_VERSION, parseChordImport, transposeChord } from './lib/chords';
+import { analyzeChords, chordsForDisplay, needsChordAnalysis, parseChordImport, transposeChord } from './lib/chords';
 import { AudioPlayer } from './lib/audio';
 import { secondsToTicks, ticksToSeconds } from './lib/timing';
 import { DRUM_CATEGORIES, routeMidi } from './lib/trackRouting';
@@ -174,7 +174,7 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [position, setPosition] = useState(0);
-  const [chordPreview, setChordPreview] = useState<{ songId: string; generated: ChordRecord[] } | null>(null);
+  const [chordPreview, setChordPreview] = useState<{ songId: string; generated: ChordRecord[]; detailed: boolean } | null>(null);
   const [analyzingChords, setAnalyzingChords] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<{ done: number; total: number; name: string; scanning?: boolean } | null>(null);
@@ -239,12 +239,13 @@ export default function App() {
   const duration = activeSong?.duration ?? 0;
   const lyricEvents = useMemo(() => [...(activeSong?.lyricEvents ?? [])].sort((a, b) => a.tick - b.tick), [activeSong]);
   const songPpq = activeSong?.ppq || 480;
-  const songTick = activeSong ? secondsToTicks(position, songPpq, activeSong.tempoMap, activeSong.tempo) : 0;
   const displayChords = useMemo(() => chordsForDisplay(activeChords), [activeChords]);
   /** Chord shapes shown to the player: transposed key, minus the capo fret. */
   const chordShift = keyShift - capo;
   const songEndTick = activeSong?.endTick ?? Math.round(secondsToTicks(duration, songPpq, activeSong?.tempoMap, activeSong?.tempo));
-  const cue = chordCue(displayChords, position >= duration ? songEndTick : songTick, songEndTick, songPpq, chordShift, activeSong?.meterMap);
+  const songTick = !activeSong ? 0 : position >= duration ? songEndTick :
+    secondsToTicks(position, songPpq, activeSong.tempoMap, activeSong.tempo);
+  const cue = chordCue(displayChords, songTick, songEndTick, songPpq, chordShift, activeSong?.meterMap);
   const soundingChord = cue.current;
   const [boxSymbol, setBoxSymbol] = useState('');
   const selectShape = (symbol: string) => setBoxSymbol(old => old === symbol ? '' : symbol);
@@ -786,8 +787,7 @@ export default function App() {
       setGroups(groupRows);
       setChords(chordRows);
 
-      const outdated = chordRows.length > 0 && chordRows.every((c) => c.source === 'auto' && c.version !== CHORD_ANALYSIS_VERSION);
-      if ((chordRows.length === 0 || outdated) && decoded.midiBuffer) {
+      if (needsChordAnalysis(chordRows) && decoded.midiBuffer) {
         void ensureChordsForSong(song.id, decoded.midiBuffer);
       }
     } catch (e) {
@@ -815,20 +815,24 @@ export default function App() {
     return window.confirm('เพลงนี้มีคอร์ดที่แก้เองหรือนำเข้าไว้ ต้องการแทนที่คอร์ดทั้งหมดของเพลงนี้หรือไม่?');
   }
 
-  async function ensureChordsForSong(songId: string, midiBuffer: ArrayBuffer, requested = false) {
+  async function ensureChordsForSong(songId: string, midiBuffer: ArrayBuffer, requested = false, detailed = false) {
     setAnalyzingChords(true);
     try {
-      const generated = analyzeChords(midiBuffer, songId);
+      const generated = analyzeChords(midiBuffer, songId, detailed ? 'detailed' : 'songbook');
       if (!generated.length) {
         setNotice('วิเคราะห์คอร์ดไม่ได้ ยังเก็บคอร์ดเดิมไว้');
         return;
       }
       if (requested) {
-        if (selectedIdRef.current === songId) setChordPreview({ songId, generated });
+        if (selectedIdRef.current === songId) setChordPreview({ songId, generated, detailed });
         return;
       }
-      const saved = await replaceChords(songId, generated);
-      if (saved && selectedIdRef.current === songId) setChords(generated);
+      // A version upgrade can include songs with both edits and stale automatic cues.
+      const isCurrent = () => selectedIdRef.current === songId;
+      const saved = await saveChordAnalysis(songId, generated, 'keep', isCurrent, () => false, needsChordAnalysis);
+      if (!saved || !isCurrent()) return;
+      const updated = await listChords(songId);
+      if (isCurrent()) setChords(updated);
     } catch (e) {
       setNotice(e instanceof Error ? e.message : 'วิเคราะห์คอร์ดไม่สำเร็จ');
     } finally {
@@ -1781,7 +1785,7 @@ export default function App() {
                 ) : !activeSong ? (
                   <div className="stage-empty">ไม่มีเพลงในคิว</div>
                 ) : lyricEvents.length || activeSong.lyricLines?.length || displayChords.length ? (
-                  <KaraokeStage diagramOpen={!!box && !songbookOpen} events={lyricEvents} chords={displayChords} tick={songTick} ppq={songPpq} meters={activeSong.meterMap} endTick={songEndTick} onChord={selectShape} keyShift={chordShift} fallbackLines={activeSong.lyricLines} />
+                  <KaraokeStage cue={cue} diagramOpen={!!box && !songbookOpen} events={lyricEvents} chords={displayChords} tick={songTick} ppq={songPpq} meters={activeSong.meterMap} endTick={songEndTick} onChord={selectShape} keyShift={chordShift} fallbackLines={activeSong.lyricLines} />
                 ) : (
                   <div className="stage-empty">{activeSong.decodeStatus === 'pending' ? 'กำลังรอถอดรหัส…' : 'ไฟล์นี้ไม่มีเนื้อเพลง'}</div>
                 )}
@@ -2024,6 +2028,10 @@ export default function App() {
       {notice && <div className="toast" role="status"><span>{notice}</span><button onClick={() => setNotice('')} aria-label="ปิด"><X size={15} /></button></div>}
       {chordPreview && activeSong && activeSong.id === chordPreview.songId && selectedId === chordPreview.songId && (
         <ChordAnalysisDialog title={activeSong.title} current={activeChords} generated={chordPreview.generated}
+          detailed={chordPreview.detailed} onDetail={detailed => {
+            const midi = sessionMidi();
+            if (midi) void ensureChordsForSong(activeSong.id, midi, true, detailed);
+          }}
           onCancel={() => setChordPreview(null)} onApply={applyChordPreview} />
       )}
       {clearConfirm && (

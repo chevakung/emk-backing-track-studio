@@ -90,6 +90,7 @@ test('guitar diagrams have complete pitches, playable frets, correct bass and fi
     const [name,bass] = symbol.split('/');
     verify(symbol,pcs.indexOf(name),qualities[''],pcs.indexOf(bass));
   }
+  verify('E/G#',4,qualities[''],8);
   assert.equal(api.gripFor('F').contacts[0].high,5);
   assert.equal(api.gripFor('C13'),undefined);
   assert.equal(api.gripFor('D/A'),undefined);
@@ -138,6 +139,73 @@ test('unlabeled gap and explicit sections retain sung lines and their chords', (
   const lines = api.buildSongbookLines(events, cues([0, 'D'], [1920, 'G'], [4320, 'C']), 480, 8640);
   assert.deepEqual(lines.filter(l => l.kind === 'instrumental').map(l => l.label), ['Intro', '', 'Solo', 'Outro']);
   assert.deepEqual(lines.filter(l => l.kind === 'lyric').map(l => l.syllables[0].chord), ['G', 'C']);
+});
+
+const C7 = [...C,70], Cmaj7 = [...C,71], Csus = [60,65,67], Dm = [62,65,69];
+test('a 4/4 strum keeps its shape through transient sevenths and a suspension', () => {
+  for (const sequence of [[C,C7,C,Cmaj7],[Cmaj7,C,Csus,C],[C,Csus,C,C7]]) {
+    assert.deepEqual(chart(sequence.map((chord,i)=>[chord,i*480])), [[0,'C']]);
+  }
+});
+test('a half-beat fill between strums is not a new harmony', () => {
+  const parts = [[C,0,720],[Dm,720,240],[C,960,480],[C7,1440,240],[C,1680,240]];
+  assert.deepEqual(chart(parts, tempos), [[0,'C']]);
+});
+test('alternating bass under repeated upper triads is not a new minor seventh', () => {
+  const parts = [36,45,36,45].flatMap((bass,i)=>[[C,i*480], [[bass],i*480,480,1]]);
+  assert.deepEqual(chart(parts),[[0,'C']]);
+});
+test('broken accompaniment with passing notes does not oscillate between relative chords', () => {
+  const parts = [48,64,67,64,45,60,64,67,48,64,67,64,45,60,64,67]
+    .map((note,i)=>[[note],i*120,120]);
+  assert.deepEqual(chart(parts),[[0,'C']]);
+});
+test('meter-aware smoothing keeps structural changes with transient colors', () => {
+  assert.deepEqual(chart([[C],[C7,480],[G,960],[[...G,65],1440]],tempos),[[0,'C'],[960,'G']]);
+  assert.deepEqual(chart([[C],[Csus,480],[C,960],[G,1440,1440]],[],[3,4]),[[0,'C'],[1440,'G']]);
+  assert.deepEqual(chart([[C,0,360],[C7,360,360],[G,720,720]],[],[6,8]),[[0,'C'],[720,'G']]);
+  assert.deepEqual(chart([[C,0,960],[C7,960,960],[G,1920,1920]]),[[0,'C'],[960,'C7'],[1920,'G']]);
+});
+test('sustained accompaniment wins over simultaneous moving upper notes', () => {
+  const parts = [[C,0,960],[G,960,960],[[71],0,480],[[76],480,480],[[72],960,480],[[69],1440,480]];
+  assert.deepEqual(chart(parts),[[0,'C'],[960,'G']]);
+  assert.deepEqual(chart([[C,0,1920],[[67,71,74],480,480],[[62,65,69],960,480],[[67,71,74],1440,480]]),[[0,'C']]);
+  assert.deepEqual(chart([[C,0,1920],[[55],0,1920],[[57,60,64],480,240],[[62,65,69],1440,240]]),[[0,'C']]);
+});
+test('alternating short seventh types resolve to their common major triad', () => {
+  assert.deepEqual(chart([C7,Cmaj7,C7,Cmaj7].map((c,i)=>[c,i*480])),[[0,'C']]);
+});
+test('well-supported fast bass and block changes remain playable at their real ticks', () => {
+  const chords = [[36,...C],[43,...G],[45,...Am],[41,57,60,65]];
+  assert.deepEqual(chart(chords.map((c,i)=>[c,i*480])),[[0,'C'],[480,'G'],[960,'Am'],[1440,'F']]);
+});
+test('highlight and current cue agree across instrumental repeats, lyrics, seeks and end', () => {
+  const chords = cues([0,'C'],[960,'G'],[3840,'Am'],[4430,'F']);
+  const events = [3840,4440,4800].map(tick=>({tick,lineIndex:0,text:'la'}));
+  for (const tick of [0,959,960,1919,1920,3839,3840,4430,4429,5279,5280]) {
+    const cue=api.chordCue(chords,tick,5280,480,2);
+    for (const view of [api.KaraokeStage,api.SongbookOverlay]) {
+      const html = renderToStaticMarkup(createElement(view, {open:true,events,chords,tick,ppq:480,endTick:5280,keyShift:2,groupMute:{}}));
+      const hits=[...html.matchAll(/(?:<b class="now">|sb-step now"><b>|-chord hit">)([^<]+)/g)].map(m=>m[1]);
+      assert.deepEqual(hits,cue.shape?[cue.shape]:[],view.name+' tick '+tick);
+    }
+  }
+});
+test('the held tail of a lyric does not add a phantom measure to the instrumental chart', () => {
+  const events = [0,1200].map(tick=>({tick,lineIndex:0,text:'la'}));
+  const lines = api.buildSongbookLines(events,cues([0,'C'],[1920,'G'],[3840,'Am']),480,5760);
+  assert.equal(chartText(lines),'G / Am /');
+  assert.equal(lines[1].start,1920);
+});
+test('ordinary lyric line breaks do not repeat a held chord', () => {
+  const events=[0,480,960,1440].map((tick,i)=>({tick,lineIndex:i,text:'la'}));
+  const lines=api.buildSongbookLines(events,cues([0,'C'],[480,'C'],[1440,'G']),480,1920);
+  assert.deepEqual(lines.map(l=>l.syllables[0].chord),['C',undefined,undefined,'G']);
+});
+test('optional detail retains deliberate variations without altering the default', () => {
+  const data=fixture([[C],[C7,480],[C,960,960]]);
+  assert.deepEqual(api.analyzeChords(data,'test','detailed').map(c=>c.symbol),['C','C7','C']);
+  assert.deepEqual(api.analyzeChords(data,'test').map(c=>c.symbol),['C']);
 });
 
 test('all twelve major and minor triads', () => {
@@ -214,8 +282,52 @@ test('clear sevenths and suspensions, no added 6 or 9 from passing melody', () =
   assert.deepEqual(chart([[C, 0, 1920], [[69], 480], [[74], 960], [[71], 1440, 180]]), [[0, 'C']]);
 });
 test('stable inverted bass beneath a full chord, not a walking bass', () => {
-  assert.deepEqual(chart([[C, 0, 960], [[40], 0, 960]]), [[0, 'C/E']]);
+  const inversion = [[C, 0, 960], [[40], 0, 960]];
+  assert.deepEqual(chart(inversion), [[0, 'C/E']]);
+  assert.deepEqual(api.analyzeChords(fixture(inversion),'test','detailed').map(c=>c.symbol),['C/E']);
   assert.deepEqual(chart([[C, 0, 1920], [[36]], [[40], 480], [[43], 960], [[36], 1440]]), [[0, 'C']]);
+});
+test('both modes retain stable inversions, leaving MIDI and chord quality intact', () => {
+  const data = fixture([[[44,56,59,64],0,960],[[42,54,57,62],960,960],
+    [[43,55,59,64],1920,960],[[44,56,59,62,64],2880,960]]);
+  const bytes = data.slice(0);
+  assert.deepEqual(api.analyzeChords(data,'test').map(c=>c.symbol), ['E/G#','D/F#','Em/G','E7/G#']);
+  assert.deepEqual(api.analyzeChords(data,'test','detailed').map(c=>c.symbol),['E/G#','D/F#','Em/G','E7/G#']);
+  assert.deepEqual(data,bytes);
+});
+test('sustained low thirds need no octave double and appear in current, next and songbook', () => {
+  const data=fixture([[[44,59,64],0,960],[[42,57,62],960,960]]);
+  const rows=api.analyzeChords(data,'test');
+  assert.equal(chartText(api.buildSongbookLines([],rows,480,1920)),'E/G# D/F# /');
+  const cue=api.chordCue(rows,0,1920,480,0);
+  assert.deepEqual([cue.shape,cue.next,cue.beats],['E/G#','D/F#',2]);
+  assert.equal(api.chordCue(rows,960,1920,480,2).shape,'E/G#');
+  assert.equal(api.chordCue(rows,0,1920,480,-2).shape,'D/F#');
+});
+test('passing bass and walking notes cannot borrow a long duration from a sustained triad', () => {
+  assert.deepEqual(chart([[[56,59,64],0,1920],[[44],0,480],[[47],480,480],[[40],960,960]]),[[0,'E']]);
+  assert.deepEqual(chart([[[42,54,57,62],0,480],[[38,54,57,62],480,1440]]),[[0,'D']]);
+});
+test('bass changes under reattacked chords make no extra cue, slash or countdown', () => {
+  const parts=[40,44,47,40].map((bass,i)=>[[bass,56,59,64],i*960,960]);
+  const rows=api.analyzeChords(fixture(parts),'test');
+  assert.deepEqual(rows.map(c=>[c.tick,c.symbol]),[[0,'E']]);
+  assert.equal(chartText(api.buildSongbookLines([],rows,480,3840)),'E / E /');
+  for (const tick of [0,720,960,1920,2880]) {
+    const cue = api.chordCue(rows,tick,3840,480,0);
+    assert.equal(cue.shape,'E');
+    assert.equal(cue.next,undefined);
+  }
+});
+test('manual and imported slash chords survive analysis, display, transposition and bar lines', () => {
+  const custom=[{tick:0,id:'m',symbol:'E/G#',source:'manual'},{tick:1920,id:'i',symbol:'D/F#',source:'import'}];
+  const generated=api.analyzeChords(fixture([[[44,56,59,64],0,1920],[[42,54,57,62],1920,1920]]),'test');
+  const {inserts,protectedRows}=api.planChordAnalysis(custom,generated,'keep');
+  assert.deepEqual(inserts,[]);
+  const rows=api.chordsForDisplay([...generated,...protectedRows]);
+  assert.deepEqual(rows,custom);
+  assert.equal(chartText(api.buildSongbookLines([],rows,480,3840)),'E/G# / D/F# /');
+  assert.equal(api.chordCue(rows,0,3840,480,2).next,'E/G#');
 });
 test('arpeggiated accompaniment across two beats', () => {
   assert.deepEqual(chart([[[48], 0, 240], [[64], 240, 240], [[67], 480, 240], [[64], 720, 240]]), [[0, 'C']]);
@@ -265,7 +377,7 @@ const analyzed = api.analyzeChords(fixture([[C], [G, 480], [Am, 960]]), target);
 
 test('Thai dialog previews the selected song with keep selected by default', () => {
   const html = renderToStaticMarkup(createElement(api.ChordAnalysisDialog, {
-    title: 'เพลงทดสอบ', current: original, generated: analyzed, onApply() {}, onCancel() {}
+    title: 'เพลงทดสอบ', current: original, generated: analyzed, detailed: false, onDetail() {}, onApply() {}, onCancel() {}
   }));
   assert.match(html, /เพลงทดสอบ/);
   assert.match(html, /<input(?=[^>]*value="keep")(?=[^>]*checked)[^>]*>/);
@@ -287,6 +399,21 @@ async function withTestSongs(check) {
     assert.deepEqual(await api.listChords(other), untouched);
   } finally { delete globalThis.window; }
 }
+
+test('stale mixed caches refresh once and preserve manual/import rows in SQLite', () =>
+  withTestSongs(async before => {
+    assert.ok(api.CHORD_ANALYSIS_VERSION > 3);
+    assert.ok(api.needsChordAnalysis([]));
+    assert.ok(api.needsChordAnalysis([{source:'auto', version:3},...before]));
+    assert.equal(api.needsChordAnalysis(before.filter(c=>c.source!=='auto')), false);
+    const refresh = () => api.saveChordAnalysis(target,analyzed,'keep',()=>true,()=>assert.fail(),api.needsChordAnalysis);
+    assert.equal(await refresh(), true);
+    const after = await api.listChords(target);
+    assert.deepEqual(after.filter(c=>c.source!=='auto'),before.filter(c=>c.source!=='auto'));
+    assert.deepEqual(after.filter(c=>c.source==='auto'),[analyzed[2]]);
+    assert.equal(await refresh(), false);
+    assert.deepEqual(await api.listChords(target),after);
+  }));
 
 test('keep updates only auto rows and skips collisions with manual and imported ticks', () =>
   withTestSongs(async before => {

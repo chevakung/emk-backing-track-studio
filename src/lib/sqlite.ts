@@ -742,16 +742,18 @@ export function planChordAnalysis(current: ChordRecord[], generated: ChordRecord
   return { protectedRows, inserts };
 }
 
-/** Apply a user-requested analysis to the currently selected song only. */
+/** Update only the selected song. Recheck cache eligibility inside the write path. */
 export async function saveChordAnalysis(
   songId: string, generated: ChordRecord[], mode: AnalysisMode,
-  isCurrent: () => boolean, confirmAll: (counts: { total: number; manual: number; imported: number }) => boolean
+  isCurrent: () => boolean, confirmAll: (counts: { total: number; manual: number; imported: number }) => boolean,
+  eligible?: (current: ChordRecord[]) => boolean
 ) {
   if (!generated.length || generated.some(c => c.songId !== songId || c.source !== 'auto')) return false;
   await openLibraryDb();
   if (!isCurrent()) return false;
   // Read again after preview. No async gap between checking, confirming and writing.
   const current = readChordRows(songId);
+  if (eligible && !eligible(current)) return false;
   const { protectedRows, inserts } = planChordAnalysis(current, generated, mode);
   if (mode === 'all') {
     if (!confirmAll({

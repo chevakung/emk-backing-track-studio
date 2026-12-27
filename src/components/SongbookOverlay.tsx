@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChordPreview } from './ChordPreview';
-import type { chordCue } from '../lib/chordCue';
+import { chordCue } from '../lib/chordCue';
 import type { CSSProperties, ReactNode } from 'react';
 import {
   ChevronDown, Crosshair, Drum, Guitar, Maximize2, Music4, Pause, Play,
@@ -95,7 +95,8 @@ export function SongbookOverlay({
     if (lines[i].start <= tick) active = i;
     else break;
   }
-  const started = lines.length > 0 && lines[active].start <= tick && (events.length > 0 || lines[active].kind === 'instrumental');
+  const current = (cue ?? chordCue(chords, tick, endTick, ppq, keyShift, meters)).current;
+  const started = tick < endTick && lines.length > 0 && lines[active].start <= tick && (events.length > 0 || lines[active].kind === 'instrumental');
 
   useEffect(() => {
     if (!open) return;
@@ -243,7 +244,7 @@ export function SongbookOverlay({
                     <span className="sb-chart-chords">
                       {line.chords.map((c, i) => {
                         const next = line.chords[i + 1];
-                        const now = isActive && c.tick <= tick && (!next || next.tick > tick);
+                        const now = isActive && c.symbol === current?.symbol && c.tick <= tick && (!next || next.tick > tick);
                         return (
                           <span key={i} className={`sb-step${now ? ' now' : ''}`}>
                             <b>{transposeChord(c.symbol, keyShift)}</b>
@@ -261,7 +262,7 @@ export function SongbookOverlay({
                       return (
                         <span className="sb-syl" key={i}>
                           {s.chord ? (
-                            <button type="button" onClick={() => onChord?.(s.chord!)} className={`sb-chord${isActive && (s.chordTick ?? s.start) <= tick && tick < (s.chordEnd ?? Infinity) ? ' hit' : ''}`}>
+                            <button type="button" onClick={() => onChord?.(s.chord!)} className={`sb-chord${isActive && s.chord === current?.symbol && (s.chordTick ?? s.start) <= tick && tick < (s.chordEnd ?? Infinity) ? ' hit' : ''}`}>
                               {transposeChord(s.chord, keyShift)}
                             </button>
                           ) : null}
