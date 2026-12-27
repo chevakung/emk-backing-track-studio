@@ -285,6 +285,12 @@ export async function insertRoot(root: LibraryRoot) {
   schedulePersist();
 }
 
+export async function rootKind(id: string): Promise<LibraryRoot['kind'] | undefined> {
+  await openLibraryDb();
+  const kind = requireDb().selectValue('SELECT kind FROM roots WHERE id = ?', [id]);
+  return kind === 'directory' || kind === 'loose' ? kind : undefined;
+}
+
 export async function listRoots(): Promise<LibraryRoot[]> {
   await openLibraryDb();
   const rows = requireDb().exec({
@@ -546,6 +552,20 @@ export async function searchSongs(
   return rows.map(rowToSong);
 }
 
+/** Bounded primary-key lookups, without loading lyric blobs or sorting whole playlists. */
+export async function recommendationSongs(ids?: string[]): Promise<SongRecord[]> {
+  if (ids && !ids.length) return [];
+  await openLibraryDb();
+  const keys = ids?.slice(0, 128);
+  const rows = requireDb().exec({
+    sql: `SELECT ${SONG_LITE_COLS} FROM songs WHERE songs.id IN (${
+      keys ? keys.map(() => '?').join(',') : 'SELECT songId FROM playlist_songs LIMIT 64'
+    })`,
+    bind: keys, rowMode: 'object', returnValue: 'resultRows'
+  }) as Record<string, unknown>[];
+  return rows.map(rowToSong);
+}
+
 /** Fast indexed lookup by exact artist name (case-insensitive). */
 export async function listSongsByArtist(artist: string, limit = 24): Promise<SongRecord[]> {
   const a = artist.trim();
@@ -554,7 +574,6 @@ export async function listSongsByArtist(artist: string, limit = 24): Promise<Son
   const rows = requireDb().exec({
     sql: `SELECT ${SONG_LITE_COLS} FROM songs
           WHERE songs.artist = ? COLLATE NOCASE
-          ORDER BY songs.lastPlayedAt DESC, songs.title COLLATE NOCASE
           LIMIT ?`,
     bind: [a, limit],
     rowMode: 'object',

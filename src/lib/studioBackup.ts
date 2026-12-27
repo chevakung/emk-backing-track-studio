@@ -1,5 +1,5 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
-import { persistDirectoryRoot, pickDirectory, pickStudioBackupFile, saveBytesWithPicker } from './fsAccess';
+import { clearRootSession, persistDirectoryRoot, pickDirectory, pickStudioBackupFile, saveBytesWithPicker } from './fsAccess';
 import { loadRecommendProfile, restoreRecommendProfile, type RecommendProfile } from './recommend';
 import { applyTheme, loadTheme, type AppTheme } from './theme';
 import { countSongs, exportLibraryDbBytes, listRoots, replaceLibraryFromBytes } from './sqlite';
@@ -101,6 +101,7 @@ export async function importStudioBackup(opts?: {
   }
 
   await replaceLibraryFromBytes(dbPart);
+  clearRootSession();
 
   if (unzipped['recommend-profile.json']) {
     try {

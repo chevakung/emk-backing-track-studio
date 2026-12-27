@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, startTransition } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, startTransition } from 'react';
 import { createPortal } from 'react-dom';
 import type { CSSProperties, ReactNode } from 'react';
 import {
@@ -13,7 +13,7 @@ import { analyzeChords, chordsForDisplay, needsChordAnalysis, parseChordImport, 
 import { AudioPlayer } from './lib/audio';
 import { secondsToTicks, ticksToSeconds } from './lib/timing';
 import { DRUM_CATEGORIES, routeMidi } from './lib/trackRouting';
-import { resolveSongFile, warmPersistedRootPermissions } from './lib/fsAccess';
+import { resolveSongFile, isAccessError, reconnectRoot, repickRoot, sessionFolder, useSessionFolder, type SessionFolder } from './lib/fsAccess';
 import {
   addDirectoryToLibrary,
   addFilesToLibrary,
@@ -29,6 +29,8 @@ import {
 } from './lib/library';
 import {
   countSongs,
+  rootKind,
+  recommendationSongs,
   createPlaylist,
   deleteChord as dbDeleteChord,
   deletePlaylist,
@@ -59,7 +61,7 @@ import { ChordPreview } from './components/ChordPreview';
 import { chordCue } from './lib/chordCue';
 import { KaraokeStage } from './components/KaraokeStage';
 import { SongbookOpenButton, SongbookOverlay } from './components/SongbookOverlay';
-import { buildRecommendations, noteSongPlayed, recordPlayPair } from './lib/recommend';
+import { buildRecommendations, clearRecommendationHistory, noteDiscovery, noteSongPlayed, recordPlayPair } from './lib/recommend';
 import { exportStudioBackup, importStudioBackup, rebindLibraryFolders } from './lib/studioBackup';
 import { applyTheme, loadTheme, toggleTheme, type AppTheme } from './lib/theme';
 import type { ChordRecord, GroupMix, LibraryView, Playlist, SongRecord, TrackMix } from './types';
@@ -161,6 +163,7 @@ export default function App() {
   const [playingEntryId, setPlayingEntryId] = useState<string | null>(null);
   const [playlistBrowse, setPlaylistBrowse] = useState<Playlist | null>(null);
   const [recsUpNext, setRecsUpNext] = useState<SongRecord[]>([]);
+  const [recsFresh, setRecsFresh] = useState<SongRecord[]>([]);
   const [recsForYou, setRecsForYou] = useState<SongRecord[]>([]);
   const [tracks, setTracks] = useState<TrackMix[]>([]);
   const [groups, setGroups] = useState<GroupMix[]>([]);
@@ -217,6 +220,11 @@ export default function App() {
   const [editKey, setEditKey] = useState('');
   const [booting, setBooting] = useState(true);
   const [fsOk, setFsOk] = useState(true);
+  const [access, setAccess] = useState<{ id: string; kind: 'directory' | 'loose'; prompt: boolean; denied: boolean } | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const folderInput = useRef<HTMLInputElement>(null);
+  const folderTarget = useRef<SongRecord | null>(null);
+  const canPickFiles = typeof HTMLInputElement !== 'undefined' && 'webkitdirectory' in HTMLInputElement.prototype;
   const sfRef = useRef<HTMLInputElement>(null);
   const chordImportRef = useRef<HTMLInputElement>(null);
   const routingRef = useRef<{ songId: string; trackChannels: Map<string, number> } | null>(null);
@@ -233,11 +241,12 @@ export default function App() {
   playingEntryIdRef.current = playingEntryId;
   const playNextInQueueRef = useRef<() => void>(() => {});
 
-  const activeTracks = tracks.filter((t) => t.songId === selectedId).sort((a, b) => a.trackIndex - b.trackIndex);
-  const activeGroups = groups.filter((g) => g.songId === selectedId);
+  const activeTracks = useMemo(() => tracks.filter(t => t.songId === selectedId)
+    .sort((a,b) => a.trackIndex - b.trackIndex), [tracks, selectedId]);
+  const activeGroups = useMemo(() => groups.filter(g => g.songId === selectedId), [groups, selectedId]);
   const activeChords = useMemo(() => chords.filter((c) => c.songId === selectedId).sort((a, b) => a.tick - b.tick), [chords, selectedId]);
   const duration = activeSong?.duration ?? 0;
-  const lyricEvents = useMemo(() => [...(activeSong?.lyricEvents ?? [])].sort((a, b) => a.tick - b.tick), [activeSong]);
+  const lyricEvents = useMemo(() => [...(activeSong?.lyricEvents ?? [])].sort((a, b) => a.tick - b.tick), [activeSong?.lyricEvents]);
   const songPpq = activeSong?.ppq || 480;
   const displayChords = useMemo(() => chordsForDisplay(activeChords), [activeChords]);
   /** Chord shapes shown to the player: transposed key, minus the capo fret. */
@@ -248,7 +257,7 @@ export default function App() {
   const cue = chordCue(displayChords, songTick, songEndTick, songPpq, chordShift, activeSong?.meterMap);
   const soundingChord = cue.current;
   const [boxSymbol, setBoxSymbol] = useState('');
-  const selectShape = (symbol: string) => setBoxSymbol(old => old === symbol ? '' : symbol);
+  const selectShape = useCallback((symbol: string) => setBoxSymbol(old => old === symbol ? '' : symbol), []);
   const box = boxSymbol && <ChordBox shape={transposeChord(boxSymbol, chordShift)} close={() => setBoxSymbol('')} />;
   const originalKey = activeSong && activeSong.key !== '—' ? activeSong.key : null;
   const currentKey = originalKey ? shiftKeyName(originalKey, keyShift) : null;
@@ -257,6 +266,8 @@ export default function App() {
   const hasSearch = query.trim().length > 0;
 
   const recGenRef = useRef(0);
+  const [recReasons,setRecReasons] = useState(new Map<string,string>());
+  const countedSearch = useRef('');
 
   async function refreshRecommendations() {
     const gen = ++recGenRef.current;
@@ -265,15 +276,18 @@ export default function App() {
       const rec = await buildRecommendations({
         currentId: selectedIdRef.current,
         excludeIds: exclude,
-        limit: 20
+        limit: 5
       });
       if (gen !== recGenRef.current) return;
       setRecsUpNext(rec.upNext);
       setRecsForYou(rec.forYou);
+      setRecsFresh(rec.fresh);
+      setRecReasons(rec.reasons);
     } catch {
       if (gen !== recGenRef.current) return;
       setRecsUpNext([]);
       setRecsForYou([]);
+      setRecsFresh([]);
     }
   }
 
@@ -348,7 +362,7 @@ export default function App() {
         await refreshLibrary();
         const saved = await loadSoundFont();
         if (saved) {
-          setSoundFont(saved.data.slice(0));
+          setSoundFont(saved.data);
           setSoundFontName(saved.name);
         }
       } catch (e) {
@@ -370,6 +384,27 @@ export default function App() {
     const t = window.setTimeout(() => { void runSearch(query); }, 160);
     return () => window.clearTimeout(t);
   }, [query]);
+
+  // Record resolved searches only after the user settles on an exact local match.
+  useEffect(() => {
+    const term = query.trim().toLowerCase();
+    if (countedSearch.current !== term) countedSearch.current = '';
+    if (!term || countedSearch.current) return;
+    const exact = songs.find(t=>t.title.trim().toLowerCase()===term);
+    const match = exact ?? songs.find(t=>t.artist.trim().toLowerCase()===term);
+    if (!match) return;
+    const timer = window.setTimeout(() => {
+      noteDiscovery(match,exact ? 'title' : 'artist');
+      countedSearch.current = term;
+    }, 850);
+    return () => window.clearTimeout(timer);
+  }, [query,songs]);
+
+  useEffect(() => {
+    if (booting || viewRef.current.kind !== 'all' || hasSearch) return;
+    const timer = window.setTimeout(() => void refreshRecommendations(), 120);
+    return () => window.clearTimeout(timer);
+  }, [selectedId,queue.length,hasSearch]);
 
   // View / playlist browse: only refresh the side list — skip recounting 100k+ songs.
   useEffect(() => {
@@ -468,15 +503,9 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Mobile browsers: unlock audio + folder access on the first tap so later songs don't re-prompt.
+  // Audio unlock must not trigger file access, especially for unrelated roots.
   useEffect(() => {
-    let warmed = false;
-    const onGesture = () => {
-      void player.unlock();
-      if (warmed) return;
-      warmed = true;
-      void warmPersistedRootPermissions().catch(() => { warmed = false; });
-    };
+    const onGesture = () => { void player.unlock(); };
     window.addEventListener('pointerdown', onGesture, true);
     window.addEventListener('touchend', onGesture, true);
     window.addEventListener('keydown', onGesture, true);
@@ -490,7 +519,7 @@ export default function App() {
   async function persistSoundFont(file: File) {
     const data = await file.arrayBuffer();
     await saveSoundFont(file.name, data);
-    setSoundFont(data.slice(0));
+    setSoundFont(data);
     setSoundFontName(file.name);
     setNotice(`ใช้ SoundFont: ${file.name} (จำไว้ให้แล้ว)`);
   }
@@ -504,10 +533,20 @@ export default function App() {
     setNotice('ยกเลิกแล้ว');
   }
 
-  async function startAddFolder() {
+  function chooseSessionFolder(song: SongRecord | null) {
+    setMenu(null);
+    folderTarget.current = song;
+    const input = folderInput.current;
+    if (!input || !canPickFiles) return;
+    input.webkitdirectory = true;
+    openFilePicker(input);
+  }
+
+  async function startAddFolder(session?: SessionFolder) {
     if (importingRef.current) return;
-    if (!supportsDirectoryPicker()) {
-      setNotice('ใช้ Chrome หรือ Edge เพื่อนำเข้าโฟลเดอร์');
+    if (!session && !supportsDirectoryPicker()) {
+      if (canPickFiles) return chooseSessionFolder(null);
+      setNotice('เบราว์เซอร์นี้ไม่รองรับการเลือกโฟลเดอร์ โปรดใช้ Chrome หรือ Edge');
       return;
     }
     cancelSignal.current = { cancelled: false };
@@ -518,6 +557,7 @@ export default function App() {
     setMenu(null);
     try {
       const result = await addDirectoryToLibrary({
+        session,
         signal: cancelSignal.current,
         onProgress: (p) => {
           if (runId !== importRunRef.current) return;
@@ -529,8 +569,20 @@ export default function App() {
         }
       });
       if (runId !== importRunRef.current) return;
+      // A re-scan keeps song IDs. Refresh queued snapshots without replacing
+      // the live MIDI or creating another entry for the same file.
+      if (result.updated) {
+        const ids = [...new Set(queueRef.current.filter(e=>e.song.rootId===result.root.id).map(e=>e.song.id))];
+        const latest = new Map<string,SongRecord>();
+        for (let i=0;i<ids.length;i+=128) {
+          for (const song of await recommendationSongs(ids.slice(i,i+128))) latest.set(song.id,song);
+        }
+        setQueue(rows=>rows.map(e=>latest.has(e.song.id) ? {...e,song:latest.get(e.song.id)!} : e));
+      }
       await refreshLibrary();
-      if (result.added > 0 || result.updated > 0) {
+      if (session) {
+        setNotice(`เพิ่ม ${result.added} เพลง · หลังโหลดหน้าใหม่ให้เลือกโฟลเดอร์เดิมเมื่อเปิดเพลง`);
+      } else if (result.added > 0 || result.updated > 0) {
         setNotice(`เพิ่มจากโฟลเดอร์ “${result.root.name}” · สแกน ${result.scanned} · ใหม่ ${result.added} · อัปเดต ${result.updated}`);
       } else {
         setNotice(`โฟลเดอร์ “${result.root.name}” · สแกน ${result.scanned} · ไม่มีไฟล์ใหม่ (ข้ามซ้ำ)`);
@@ -696,7 +748,25 @@ export default function App() {
     }
   }
 
+  async function connectSelected(song: SongRecord) {
+    if (connecting || !access || access.id !== song.id) return;
+    setConnecting(true);
+    try {
+      const ok = access.prompt ? await reconnectRoot(song.rootId) :
+        await repickRoot(song.rootId, access.kind, song.relativePath);
+      if (selectedIdRef.current !== song.id) return;
+      if (ok) await selectSong(song);
+      else if (access.prompt) setAccess({ ...access, prompt: false, denied: true });
+    } catch {
+      if (selectedIdRef.current === song.id) {
+        setAccess({ ...access, prompt: false });
+        setNotice('เชื่อมต่อไม่สำเร็จ กรุณาเลือกตำแหน่งเดิม');
+      }
+    } finally { setConnecting(false); }
+  }
+
   async function selectSong(song: SongRecord) {
+    setAccess(null);
     player.clear();
     setLoaded(false);
     setPlaying(false);
@@ -720,6 +790,7 @@ export default function App() {
 
     try {
       const file = await resolveSongFile(song.rootId, song.relativePath);
+      if (selectedIdRef.current !== song.id) return;
       const decoded = await decodeEmk(file, {
         songId: song.id,
         rootId: song.rootId,
@@ -783,6 +854,7 @@ export default function App() {
         trackRows = trackRows.map((t) => (isMelodyGuideTrack(t) ? { ...t, muted: true } : t));
         await replaceTracks(song.id, trackRows);
       }
+      if (selectedIdRef.current !== song.id) return;
       setTracks(trackRows);
       setGroups(groupRows);
       setChords(chordRows);
@@ -792,8 +864,14 @@ export default function App() {
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : '';
-      if (msg === 'MISSING_ROOT') {
-        setNotice(`ไม่พบตำแหน่งโฟลเดอร์ของ “${song.title}” — ไปที่ตั้งค่า → เปลี่ยนตำแหน่งโฟลเดอร์ EMK`);
+      if (selectedIdRef.current !== song.id) return;
+      if (isAccessError(e)) {
+        const kind = await rootKind(song.rootId);
+        if (selectedIdRef.current !== song.id) return;
+        if (!kind) { setNotice('ไม่พบตำแหน่งเพลงในคลัง'); return; }
+        setSongbookOpen(false);
+        setNotice('');
+        setAccess({id: song.id, kind, prompt: msg === 'READ_PROMPT', denied: msg === 'READ_DENIED'});
       } else if (msg.startsWith('MISSING_PATH:')) {
         const path = msg.slice('MISSING_PATH:'.length);
         setNotice(`ไม่พบเพลงนี้ในโฟลเดอร์ที่ตั้งค่าไว้ · ${song.fileName}${path && path !== song.fileName ? ` (${path})` : ''} — ตรวจโครงสร้างโฟลเดอร์ย่อยหรือกด “เปลี่ยนตำแหน่งโฟลเดอร์ EMK”`);
@@ -877,7 +955,8 @@ export default function App() {
     try {
       const routed = routeMidi(midi.slice(0), keyShift, drumTrackIndexes(activeTracks));
       routingRef.current = { songId: activeSong.id, trackChannels: routed.trackChannels };
-      await player.loadAndPlay(routed.bytes, soundFont.slice(0), routed.channelCount, routed.drumChannels, at);
+      const started = await player.loadAndPlay(routed.bytes, soundFont, routed.channelCount, routed.drumChannels, at);
+      if (started === false || selectedIdRef.current !== activeSong.id) return;
       if (routed.sharedTracks.length) setNotice(`${routed.sharedTracks.length} แทร็กยังต้องใช้ช่องเสียงร่วมกัน เพราะช่องว่างไม่พอ`);
       player.setTempo(tempo);
       await applyMixerRouting(activeSong.id);
@@ -945,7 +1024,8 @@ export default function App() {
       try {
         const routed = routeMidi(midi.slice(0), next, drumTrackIndexes(activeTracks));
         routingRef.current = { songId: activeSong.id, trackChannels: routed.trackChannels };
-        await player.loadAndPlay(routed.bytes, soundFont.slice(0), routed.channelCount, routed.drumChannels, at, was);
+        const started = await player.loadAndPlay(routed.bytes, soundFont, routed.channelCount, routed.drumChannels, at, was);
+        if (started === false || selectedIdRef.current !== activeSong.id) return;
         player.setTempo(tempo);
         await applyMixerRouting(activeSong.id);
         if (!was) setPlaying(false);
@@ -998,7 +1078,17 @@ export default function App() {
     seekTo(ticksToSeconds(target, songPpq, activeSong.tempoMap, activeSong.tempo));
   }
 
-  function enqueue(song: SongRecord) {
+  // Only the explicit Play control may start a recommendation after decoding.
+  const [requestedPlay, setRequestedPlay] = useState<string | null>(null);
+  useEffect(() => {
+    if (!requestedPlay) return;
+    setRequestedPlay(null);
+    if (requestedPlay === selectedId && sessionMidi()) playSong();
+  }, [requestedPlay]);
+
+  function enqueue(song: SongRecord, openNow = false, play = false) {
+    if (query.trim() && !countedSearch.current) noteDiscovery(song,'title');
+    noteDiscovery(song,'choice');
     const entryId = uid();
     const prev = queueRef.current;
     const last = prev[prev.length - 1];
@@ -1009,12 +1099,15 @@ export default function App() {
     setNotice(`ใส่คิวแล้ว: ${song.title}`);
     if (query.trim()) setQuery('');
     // First song (or nothing loaded yet) → show it on the play stage immediately.
-    const shouldOpen = prev.length === 0 || !playingEntryIdRef.current;
+    const shouldOpen = openNow || prev.length === 0 || !playingEntryIdRef.current;
     if (shouldOpen) {
       setPlayingEntryId(entryId);
       playingEntryIdRef.current = entryId;
       setMobileTab('play');
-      void selectSong(song);
+      if (play) void player.unlock();
+      void selectSong(song).then(() => {
+        if (play && selectedIdRef.current === song.id && sessionMidi()) setRequestedPlay(song.id);
+      });
     }
     if (viewRef.current.kind === 'all') void refreshRecommendations();
   }
@@ -1046,12 +1139,16 @@ export default function App() {
     if (viewRef.current.kind === 'all') void refreshRecommendations();
   }
 
-  function librarySongRow(song: SongRecord, key: string, opts?: { cover?: boolean; className?: string }) {
+  function librarySongRow(song: SongRecord, key: string, opts?: { cover?: boolean; className?: string; reason?: string }) {
+    const recommended = !!opts?.reason;
+    if (recommended && (selectedId === song.id || queue.some(e => e.song.id === song.id))) return null;
     return (
       <li key={key} className={`side-song lib-song${opts?.cover ? ' has-cover' : ''}${opts?.className ? ` ${opts.className}` : ''}`}>
         {opts?.cover && <span className="song-cover sm" aria-hidden="true"><Music2 size={15} /></span>}
         <div className="rec-song-body">
-          <button type="button" className="rec-hit" onClick={() => enqueue(song)} title={`ใส่คิว: ${song.title}`}>
+          <button type="button" className="rec-hit" onClick={() => enqueue(song,recommended)}
+            title={(recommended ? 'เปิดเพลง ' : 'ใส่คิว ') + song.title}>
+            {opts?.reason && <small className="rec-reason">{opts.reason}</small>}
             <b>{song.title}</b>
           </button>
           <div className="rec-sub">
@@ -1059,6 +1156,8 @@ export default function App() {
               {song.artist || song.fileName}
             </button>
             <span className="rec-actions">
+              {recommended && <button type="button" className="rec-play" aria-label={'เล่น '+song.title}
+                onClick={()=>enqueue(song,true,true)}><Play size={16}/></button>}
               <button type="button" className="queue-text-btn" onClick={() => enqueue(song)} title={`ใส่คิว: ${song.title}`}>
                 คิว
               </button>
@@ -1174,6 +1273,8 @@ export default function App() {
       : rows.map(patch)));
     setRecsUpNext((rows) => rows.map(patch));
     setRecsForYou((rows) => rows.map(patch));
+    setRecsFresh((rows) => rows.map(patch));
+    if (viewRef.current.kind === 'all') void refreshRecommendations();
     setQueue((rows) => rows.map((e) => (e.song.id === song.id ? { ...e, song: { ...e.song, favorite } } : e)));
     setActiveSong((s) => (s && s.id === song.id ? { ...s, favorite } : s));
     setCounts((c) => ({ ...c, favorites: Math.max(0, c.favorites + (favorite ? 1 : -1)) }));
@@ -1278,6 +1379,9 @@ export default function App() {
       const fail = result.rootsFailed.length
         ? ` · ข้าม: ${result.rootsFailed.slice(0, 3).join(', ')}`
         : '';
+      if (result.rootsRebound && activeSong && access?.id === activeSong.id && selectedIdRef.current === activeSong.id) {
+        await selectSong(activeSong);
+      }
       setNotice(`อัปเดตตำแหน่งโฟลเดอร์แล้ว ${result.rootsRebound} ชุด${fail}`);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'เปลี่ยนตำแหน่งโฟลเดอร์ไม่สำเร็จ');
@@ -1433,6 +1537,7 @@ export default function App() {
       ?? queue.find((e) => e.song.id === menu)?.song
       ?? recsUpNext.find((s) => s.id === menu)
       ?? recsForYou.find((s) => s.id === menu)
+      ?? recsFresh.find((s) => s.id === menu)
     )
     : undefined;
   const menuPlaylist = menu?.startsWith('pl:') ? playlists.find((p) => `pl:${p.id}` === menu) : undefined;
@@ -1577,6 +1682,7 @@ export default function App() {
               <p>
                 {sfMissing
                   ? 'ต้องเลือก SoundFont (.sf2 / .sf3) ก่อนจึงจะมีเสียง'
+                  : !supportsDirectoryPicker() && canPickFiles ? 'เลือกโฟลเดอร์เพื่อใช้งานเฉพาะแท็บนี้'
                   : fsOk
                     ? 'นำเข้าโฟลเดอร์ = สแกนทั้งชุด · แพ็กแตก .emk ลง Imports'
                     : 'นำเข้าโฟลเดอร์ต้องใช้ Chrome หรือ Edge'}
@@ -1626,7 +1732,17 @@ export default function App() {
               </nav>
               <div className="side-panel">
                 <div className="side-head">
-                  {view.kind === 'all' && <span><Library size={16} /> คลังเพลง</span>}
+                  {view.kind === 'all' && <>
+                    <span>เพลงที่คุณอาจชอบ</span>
+                    <button type="button" className="link sm clear-history" onClick={() => {
+                      if (!window.confirm('ล้างประวัติแนะนำเพลงในเบราว์เซอร์นี้? คลังเพลง รายการโปรด เพลย์ลิสต์ คอร์ด และรายการเล่นล่าสุดยังคงอยู่')) return;
+                      try {
+                        clearRecommendationHistory();
+                        void refreshRecommendations();
+                        setNotice('ล้างประวัติแนะนำแล้ว');
+                      } catch { setNotice('เบราว์เซอร์ไม่อนุญาตให้ล้างประวัติ'); }
+                    }}>ล้างประวัติแนะนำ</button>
+                  </>}
                   {view.kind === 'queue' && (
                     <>
                       <span><ListOrdered size={16} /> คิวเพลง <em>{queue.length}</em></span>
@@ -1689,29 +1805,25 @@ export default function App() {
                     )
                   ) : view.kind === 'all' ? (
                     <div className="side-all">
-                      {(recsUpNext.length > 0 || recsForYou.length > 0) ? (
+                      {(recsUpNext.length > 0 || recsForYou.length > 0 || recsFresh.length > 0) ? (
                         <div className="side-recs side-recs-alone">
-                          {recsUpNext.length > 0 && (
-                            <>
-                              <div className="side-recs-head">มักเล่นต่อจากนี้</div>
+                          {([
+                            ['น่าเล่นต่อจากเพลงนี้', recsUpNext],
+                            ['โปรดและเลือกบ่อย', recsForYou],
+                            ['ลองฟังจากคลัง', recsFresh]
+                          ] as const).map(([title,items]) => items.length > 0 && (
+                            <section key={title}>
+                              <div className="side-recs-head">{title}</div>
                               <ul className="side-songs">
-                                {recsUpNext.map((song) => librarySongRow(song, `up-${song.id}`))}
+                                {items.map(song => librarySongRow(song, song.id, {reason:recReasons.get(song.id)}))}
                               </ul>
-                            </>
-                          )}
-                          {recsForYou.length > 0 && (
-                            <>
-                              <div className="side-recs-head">เพลงที่คุณอาจชอบ</div>
-                              <ul className="side-songs">
-                                {recsForYou.map((song) => librarySongRow(song, `fy-${song.id}`))}
-                              </ul>
-                            </>
-                          )}
+                            </section>
+                          ))}
                         </div>
                       ) : (
                         <div className="side-empty">
                           <b>เริ่มจากค้นหาหรือนำเข้าเพลง</b>
-                          <p>นำเข้าได้ที่ตั้งค่า (ไอคอนเฟือง) · เมื่อมีประวัติการเล่น จะแนะนำเพลงที่นี่</p>
+                          <p>นำเข้าได้ที่ตั้งค่า (ไอคอนเฟือง) · คำแนะนำใช้เฉพาะข้อมูลในเครื่อง</p>
                         </div>
                       )}
                     </div>
@@ -1773,7 +1885,21 @@ export default function App() {
                 )}
               </div>
             </div>
-            <div className="stage">
+            {activeSong && access && access.id === activeSong.id ? (
+              <div className="root-access" role="status">
+                <p>{access.denied ? 'ยังไม่ได้รับสิทธิ์อ่าน' : 'เชื่อมต่อเพื่ออ่านเพลงในเครื่อง'} · {activeSong.fileName}</p>
+                {(access.prompt || (access.kind === 'directory' ? supportsDirectoryPicker() : supportsOpenFilePicker())) &&
+                  <button type="button" className="btn primary" disabled={connecting} onClick={() => void connectSelected(activeSong)}>
+                    {access.prompt ? 'อนุญาตให้อ่าน' : 'เลือก'}{access.kind === 'directory' ? 'โฟลเดอร์' : 'ไฟล์'}{!access.prompt && 'เดิม'}
+                  </button>}
+                {access.kind === 'directory' && canPickFiles &&
+                  <button type="button" className="btn" disabled={connecting} onClick={() => chooseSessionFolder(activeSong)}>
+                    เลือกโฟลเดอร์เฉพาะแท็บนี้
+                  </button>}
+                {!access.prompt && (access.kind === 'directory' ? !supportsDirectoryPicker() && !canPickFiles : !supportsOpenFilePicker()) &&
+                  <p>เบราว์เซอร์นี้ไม่รองรับการเลือกตำแหน่งเดิม โปรดใช้ Chrome หรือ Edge</p>}
+              </div>
+            ) : <div className="stage">
               <button className="stage-nav" aria-label="บรรทัดก่อนหน้า" title="ไปบรรทัดเนื้อร้องก่อนหน้า" disabled={!lineStarts.length} onClick={() => jumpLine(-1)}><ChevronLeft size={26} /></button>
               <div className="stage-lyrics">
                 {sfMissing ? (
@@ -1791,7 +1917,7 @@ export default function App() {
                 )}
               </div>
               <button className="stage-nav" aria-label="บรรทัดถัดไป" title="ไปบรรทัดเนื้อร้องถัดไป" disabled={!lineStarts.length} onClick={() => jumpLine(1)}><ChevronRight size={26} /></button>
-            </div>
+            </div>}
             {!songbookOpen && box}
           </section>
 
@@ -2022,6 +2148,21 @@ export default function App() {
         document.body
       )}
 
+      <input ref={folderInput} type="file" multiple className="sr-file" tabIndex={-1} aria-hidden="true"
+        onChange={e => {
+          const input = e.currentTarget;
+          const song = folderTarget.current;
+          try {
+            if (!input.files?.length) return;
+            const folder = sessionFolder(input.files);
+            if (!song) void startAddFolder(folder);
+            else if (selectedIdRef.current === song.id) {
+              useSessionFolder(song.rootId, folder, song.relativePath);
+              void selectSong(song);
+            }
+          } catch (err) { setNotice(err instanceof Error ? err.message : 'อ่านโฟลเดอร์ไม่ได้'); }
+          finally { input.value = ''; folderTarget.current = null; }
+        }} />
       <input ref={sfRef} className="sr-file" type="file" accept=".sf2,.sf3" tabIndex={-1} aria-hidden="true" onChange={(e) => { const f = e.target.files?.[0]; if (f) void persistSoundFont(f); e.target.value = ''; }} />
       <input ref={chordImportRef} className="sr-file" type="file" accept=".json,.csv" tabIndex={-1} aria-hidden="true" onChange={(e) => { const f = e.target.files?.[0]; if (f) void importChords(f); e.target.value = ''; }} />
 

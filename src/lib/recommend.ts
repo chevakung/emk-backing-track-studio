@@ -1,5 +1,5 @@
 import type { SongRecord } from '../types';
-import { getSong, listSongsByArtist, searchSongs } from './sqlite';
+import { recommendationSongs, listSongsByArtist, searchSongs } from './sqlite';
 
 const PROFILE_KEY = 'emk-recommend-profile-v1';
 const MAX_PAIR_SOURCES = 200;
@@ -57,7 +57,7 @@ export function restoreRecommendProfile(p: RecommendProfile) {
 }
 
 function bump(map: Record<string, number>, key: string, by = 1) {
-  if (!key) return;
+  if (!key || key in Object.prototype) return;
   map[key] = (map[key] ?? 0) + by;
 }
 
@@ -111,7 +111,7 @@ function titleTokens(title: string): Set<string> {
   return new Set(
     title
       .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
       .split(/\s+/)
       .filter((t) => t.length >= 2)
   );
@@ -124,70 +124,79 @@ function overlap(a: Set<string>, b: Set<string>): number {
 }
 
 function normArtist(s: string) {
-  return s.trim().toLowerCase();
+  const value = (s ?? '').trim().toLowerCase();
+  return value === '—' || value in Object.prototype ? '' : value;
 }
 
-/** How close a candidate is to the seed song (content similarity). */
-function similarityScore(candidate: SongRecord, seed: SongRecord): number {
-  let score = 0;
-  const a = normArtist(candidate.artist);
-  const sa = normArtist(seed.artist);
-  if (a && sa && a === sa) score += 20;
-  if (seed.year && candidate.year) {
-    const d = Math.abs(seed.year - candidate.year);
-    if (d === 0) score += 10;
-    else if (d <= 3) score += 7;
-    else if (d <= 8) score += 3;
-  }
-  if (seed.key && seed.key !== '—' && candidate.key === seed.key) score += 8;
-  if (seed.tempo && candidate.tempo) {
-    const d = Math.abs(seed.tempo - candidate.tempo);
-    if (d <= 8) score += 6;
-    else if (d <= 20) score += 3;
-  }
-  score += overlap(titleTokens(seed.title), titleTokens(candidate.title)) * 4;
-  return score;
+/** Relative minor shares a key signature. Adjacent fifths differ by one accidental. */
+function keySignature(key: string) {
+  const match = /^([A-G])([#b]?)(m?)$/.exec(key);
+  if (!match) return null;
+  const root = [0,2,4,5,7,9,11]['CDEFGAB'.indexOf(match[1])];
+  return (root + (match[2]==='#' ? 1 : match[2]==='b' ? -1 : 0) + (match[3] ? 3 : 0) + 12)%12;
 }
 
-function takeUnique(rows: SongRecord[], exclude: Set<string>, n: number): SongRecord[] {
-  const out: SongRecord[] = [];
-  for (const s of rows) {
-    if (exclude.has(s.id)) continue;
-    out.push(s);
-    if (out.length >= n) break;
+function metadataMatch(song: SongRecord, seed: SongRecord) {
+  const terms: [number,string][] = [];
+  if (song.year && seed.year) {
+    const diff = Math.abs(song.year-seed.year);
+    terms.push([diff===0 ? 1 : diff<=3 ? .7 : diff<=8 ? .3 : 0, 'ปี '+song.year]);
   }
-  return out;
+  if (seed.tempo>0 && song.tempo>0) {
+    const diff = Math.abs(seed.tempo-song.tempo);
+    terms.push([diff<=8 ? 1 : diff<=20 ? .5 : 0, 'จังหวะใกล้กัน']);
+  }
+  const a = keySignature(seed.key), b = keySignature(song.key);
+  if (a!==null && b!==null) {
+    const diff=Math.abs(a-b);
+    if(seed.key===song.key) terms.push([1,'คีย์เดียวกัน']);
+    else terms.push([diff===0 ? .85 : diff===5 || diff===7 ? .6 : 0,'คีย์ใกล้กัน']);
+  }
+  const common = overlap(titleTokens(seed.title),titleTokens(song.title));
+  if (common) terms.push([Math.min(.5,common/4),'ชื่อเพลงใกล้กัน']);
+  const value = terms.reduce((sum,[v])=>sum+v,0) / Math.max(1,terms.length);
+  return {value,reason:terms.sort(([a],[b])=>b-a)[0]?.[0] ? terms[0][1] : ''};
 }
 
-/**
- * Round-robin mix so the list feels varied instead of one-signal dominated.
- * Order of buckets = priority when filling early slots.
- */
-function interleave(buckets: SongRecord[][], limit: number, exclude: Set<string>): SongRecord[] {
-  const seen = new Set(exclude);
-  const queues = buckets.map((b) => [...b]);
-  const out: SongRecord[] = [];
-  let progressed = true;
-  while (out.length < limit && progressed) {
-    progressed = false;
-    for (const q of queues) {
-      while (q.length) {
-        const s = q.shift()!;
-        if (seen.has(s.id)) continue;
-        seen.add(s.id);
-        out.push(s);
-        progressed = true;
-        break;
-      }
-      if (out.length >= limit) break;
-    }
-  }
-  return out;
+// Store aggregates of confirmed matches only. Never persist free text or partial queries.
+const DISCOVERY_KEY = 'emk-local-discovery-v1';
+const RESET_KEY = 'emk-recommend-reset';
+export function clearRecommendationHistory() {
+  localStorage.removeItem(PROFILE_KEY);
+  localStorage.removeItem(DISCOVERY_KEY);
+  localStorage.setItem(RESET_KEY,String(Date.now()));
 }
+type Counts = Record<string, number>;
+type Signals = { searches: Counts; artists: Counts; choices: Counts };
+
+function signals(): Signals {
+  try {
+    const s = JSON.parse(localStorage.getItem(DISCOVERY_KEY) ?? '{}');
+    return { searches:s.searches ?? {}, artists:s.artists ?? {}, choices:s.choices ?? {} };
+  } catch { return { searches:{}, artists:{}, choices:{} }; }
+}
+
+export function noteDiscovery(song: SongRecord, kind: 'title' | 'artist' | 'choice') {
+  const s = signals();
+  if (kind === 'choice') bump(s.choices, song.id);
+  else {
+    if (kind === 'title') bump(s.searches, song.id);
+    bump(s.artists, normArtist(song.artist));
+  }
+  trimMap(s.searches, 120);
+  trimMap(s.choices, 120);
+  trimMap(s.artists, 60);
+  try { localStorage.setItem(DISCOVERY_KEY, JSON.stringify(s)); } catch { /* private browsing */ }
+}
+
+const top = (counts: Counts, limit: number) => Object.keys(counts)
+  .sort((a,b) => counts[b]-counts[a]).slice(0,limit);
 
 export type RecommendResult = {
   upNext: SongRecord[];
   forYou: SongRecord[];
+  fresh: SongRecord[];
+  reasons: Map<string,string>;
 };
 
 export async function buildRecommendations(opts: {
@@ -195,200 +204,84 @@ export async function buildRecommendations(opts: {
   excludeIds?: Iterable<string>;
   limit?: number;
 }): Promise<RecommendResult> {
-  const limit = opts.limit ?? 20;
-  const exclude = new Set(opts.excludeIds ?? []);
+  const limit = Math.max(1, Math.min(opts.limit ?? 5, 5));
+  const exclude = new Set(opts.excludeIds);
   if (opts.currentId) exclude.add(opts.currentId);
-  const profile = loadRecommendProfile();
-
-  const seed =
-    (opts.currentId ? await getSong(opts.currentId) : undefined)
-    ?? (profile.lastSongId ? await getSong(profile.lastSongId) : undefined)
-    ?? (await searchSongs('', 0, 1, { kind: 'recent' }))[0]
-    ?? null;
-
-  const pool = new Map<string, SongRecord>();
-  const add = (rows: SongRecord[]) => {
-    for (const s of rows) {
-      if (exclude.has(s.id)) continue;
-      pool.set(s.id, s);
-    }
-  };
-
-  const [recentRows, favoriteRows, playlistRows] = await Promise.all([
-    searchSongs('', 0, 40, { kind: 'recent' }),
-    searchSongs('', 0, 40, { kind: 'favorites' }),
-    searchSongs('', 0, 40, { kind: 'playlists' })
+  const p = loadRecommendProfile();
+  const s = signals();
+  const pairs = p.pairs[opts.currentId || p.lastSongId || ''] ?? {};
+  const ids = new Set([opts.currentId, p.lastSongId, ...top(pairs,20), ...top(s.searches,24),
+    ...top(s.choices,24), ...top(p.plays,30)].filter((id):id is string => !!id));
+  // Only indexed queries with bounded output. No per-song reads, including on cold start.
+  const [known, recent, favorites, playlist, sample] = await Promise.all([
+    recommendationSongs([...ids]), searchSongs('',0,32,{kind:'recent'}),
+    searchSongs('',0,32,{kind:'favorites'}), recommendationSongs(), searchSongs('',0,80)
   ]);
-  add(recentRows);
-  add(favoriteRows);
-  add(playlistRows);
-
-  // Same artist as the song that is / was playing.
-  const seedArtist = seed?.artist ? normArtist(seed.artist) : '';
-
-  // Artists from favorites + playlists → other songs by those artists.
-  const tasteOwned = new Set<string>();
-  const tasteArtistHits = new Map<string, { label: string; weight: number }>();
-  const bumpTasteArtist = (raw: string, by: number) => {
-    const key = normArtist(raw);
-    if (!key) return;
-    const cur = tasteArtistHits.get(key);
-    if (cur) cur.weight += by;
-    else tasteArtistHits.set(key, { label: raw.trim(), weight: by });
-  };
-  for (const s of favoriteRows) {
-    tasteOwned.add(s.id);
-    bumpTasteArtist(s.artist, 3);
+  // Clearing recommendation history leaves the library's Recent tab intact.
+  let resetAt = 0;
+  try { resetAt = Number(localStorage.getItem(RESET_KEY) || 0); } catch { /* private browsing */ }
+  const recentIds = new Set(recent.filter(t=>(t.lastPlayedAt ?? 0)>resetAt).map(t=>t.id));
+  const seed = known.find(t => t.id === opts.currentId) ?? known.find(t => t.id === p.lastSongId)
+    ?? recent.find(t=>recentIds.has(t.id)) ?? favorites[0] ?? playlist[0];
+  const owned = new Set(playlist.map(t => t.id));
+  const artists = new Map<string,number>();
+  for (const song of [...favorites,...playlist]) {
+    const artist = normArtist(song.artist);
+    if (artist) artists.set(artist,(artists.get(artist) ?? 0)+(song.favorite ? 3 : 2));
   }
-  for (const s of playlistRows) {
-    tasteOwned.add(s.id);
-    bumpTasteArtist(s.artist, 2);
+  const seedArtist = seed ? normArtist(seed.artist) : '';
+  const keys = new Set([seedArtist,...top(s.artists,3), ...[...artists.keys()]
+    .sort((a,b)=>artists.get(b)!-artists.get(a)!).slice(0,4), ...top(p.artists,2)].filter(Boolean));
+  const more = await Promise.all([...keys].map(a => listSongsByArtist(a,16)));
+  const pool = new Map<string,SongRecord>();
+  for (const t of [...known,...recent.filter(t=>recentIds.has(t.id)),...favorites,...playlist,...more.flat(),...sample]) {
+    if (!exclude.has(t.id)) pool.set(t.id,t);
   }
-
-  const tasteArtists = [...tasteArtistHits.entries()]
-    .sort((a, b) => b[1].weight - a[1].weight)
-    .slice(0, 5);
-
-  // Artists the user plays often (for variety when seed artist pool is thin).
-  const topArtists = Object.entries(profile.artists)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([a]) => a)
-    .filter((a) => a && a !== seedArtist && !tasteArtistHits.has(a));
-
-  // Indexed artist lookups — avoids full-table LIKE scans over 100k+ songs.
-  const artistQueries: Promise<SongRecord[]>[] = [];
-  if (seedArtist && seed) artistQueries.push(listSongsByArtist(seed.artist, 24));
-  for (const [key, { label }] of tasteArtists) {
-    if (key === seedArtist) continue;
-    artistQueries.push(listSongsByArtist(label, 14));
-  }
-  for (const a of topArtists) artistQueries.push(listSongsByArtist(a, 10));
-  if (artistQueries.length) {
-    const batches = await Promise.all(artistQueries);
-    for (const rows of batches) add(rows);
-  }
-
-  // Songs often played after this one (or the previous one).
-  const pairSources = [opts.currentId, profile.lastSongId, seed?.id].filter(Boolean) as string[];
-  const followCandidates: { id: string; weight: number }[] = [];
-  for (const from of pairSources) {
-    const row = profile.pairs[from];
-    if (!row) continue;
-    for (const [id, n] of Object.entries(row)) {
-      if (exclude.has(id) || n < 1) continue;
-      followCandidates.push({ id, weight: n });
+  const rank = [...pool.values()].map(song => {
+    const id = song.id, artist = normArtist(song.artist);
+    const history = p.plays[id] || 0, searches = s.searches[id] || 0, choices = s.choices[id] || 0;
+    const artistSearches = s.artists[artist] || 0;
+    const sameArtist = !!artist && artist === seedArtist;
+    const affinity = sameArtist ? 1 : Math.min(1,
+      (artistSearches*3 + (p.artists[artist] || 0)*2 + (artists.get(artist) ?? 0))/10);
+    const personal = Math.min(1,(searches*3 + choices*2 + history*3 + (recentIds.has(id) ? 1 : 0))/12);
+    const saved = song.favorite ? 1 : owned.has(id) ? .85 : 0;
+    // Missing values provide no evidence. Normalize over available comparisons.
+    const meta = seed ? metadataMatch(song,seed) : {value:0,reason:''};
+    const score = 30*affinity + 30*personal + 25*saved + 15*meta.value;
+    const reason = history >= 2 ? 'เล่นบ่อยของคุณ'
+      : searches >= 2 ? 'ค้นหาบ่อย' : searches ? 'เคยค้นหา' : choices >= 2 ? 'เลือกบ่อย'
+      : song.favorite ? 'รายการโปรด' : owned.has(id) ? 'ในเพลย์ลิสต์'
+      : artistSearches ? 'ศิลปินที่เคยค้นหา' : sameArtist ? 'ศิลปินเดียวกัน'
+      : artists.has(artist) ? 'ศิลปินในรายการของคุณ'
+      : p.artists[artist] ? 'ศิลปินที่เคยเล่น' : meta.reason ||
+        (recentIds.has(id) ? 'เคยเล่น' : 'จากคลังเพลง');
+    const pair = pairs[id] || 0;
+    const continuation = (sameArtist ? 30 : 0) + 15*meta.value + Math.min(30,pair*10);
+    return { song, artist, score, reason, history, searches, choices, saved, continuation, pair, meta };
+  }).sort((a,b)=>b.score-a.score);
+  const seen = new Set<string>();
+  const reasons = new Map<string,string>();
+  function group(rows: typeof rank, next = false) {
+    const out: SongRecord[] = [];
+    const counts = new Map<string,number>();
+    for (const cap of [1,2,Infinity]) for (const r of rows) {
+      if (out.length >= limit) return out;
+      const {song,artist} = r;
+      if (seen.has(song.id) || (artist && (counts.get(artist) ?? 0) >= cap)) continue;
+      counts.set(artist,(counts.get(artist) ?? 0)+1);
+      seen.add(song.id);
+      reasons.set(song.id,next && r.pair ? 'มักเลือกต่อกัน' : r.reason);
+      out.push(song);
     }
+    return out;
   }
-  followCandidates.sort((a, b) => b.weight - a.weight);
-  for (const { id } of followCandidates.slice(0, 24)) {
-    if (pool.has(id)) continue;
-    const s = await getSong(id);
-    if (s) pool.set(s.id, s);
-  }
-
-  // Frequently replayed song ids from the local profile.
-  const frequentIds = Object.entries(profile.plays)
-    .filter(([, n]) => n >= 2)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 30)
-    .map(([id]) => id);
-  for (const id of frequentIds) {
-    if (exclude.has(id) || pool.has(id)) continue;
-    const s = await getSong(id);
-    if (s) pool.set(s.id, s);
-  }
-
-  const all = [...pool.values()];
-
-  const sameArtist = seedArtist
-    ? all
-      .filter((s) => normArtist(s.artist) === seedArtist)
-      .sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))
-    : [];
-
-  // A few songs already in favorites / playlists — capped so they compete with other signals.
-  const fromOwnedTaste = [...tasteOwned]
-    .map((id) => pool.get(id))
-    .filter((s): s is SongRecord => Boolean(s && !exclude.has(s.id)))
-    .sort((a, b) => {
-      const fa = a.favorite ? 1 : 0;
-      const fb = b.favorite ? 1 : 0;
-      if (fb !== fa) return fb - fa;
-      return (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0);
-    });
-
-  // Same artists as favorites/playlists, but other songs (not already in those lists).
-  const tasteArtistKeys = new Set(tasteArtists.map(([k]) => k));
-  const fromTasteArtists = all
-    .filter((s) => {
-      if (tasteOwned.has(s.id)) return false;
-      const a = normArtist(s.artist);
-      return Boolean(a && tasteArtistKeys.has(a));
-    })
-    .sort((a, b) => {
-      const wa = tasteArtistHits.get(normArtist(a.artist))?.weight ?? 0;
-      const wb = tasteArtistHits.get(normArtist(b.artist))?.weight ?? 0;
-      if (wb !== wa) return wb - wa;
-      return (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0);
-    });
-
-  const similar = seed
-    ? all
-      .map((s) => ({ s, score: similarityScore(s, seed) }))
-      .filter((r) => r.score >= 8 && normArtist(r.s.artist) !== seedArtist)
-      .sort((a, b) => b.score - a.score)
-      .map((r) => r.s)
-    : [];
-
-  const recent = recentRows
-    .filter((s) => !exclude.has(s.id))
-    .sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0));
-
-  const frequent = frequentIds
-    .map((id) => pool.get(id))
-    .filter((s): s is SongRecord => Boolean(s));
-
-  const followOns: SongRecord[] = [];
-  const seenFollow = new Set<string>();
-  for (const { id } of followCandidates) {
-    if (seenFollow.has(id) || exclude.has(id)) continue;
-    const s = pool.get(id) ?? await getSong(id);
-    if (!s) continue;
-    seenFollow.add(id);
-    followOns.push(s);
-    if (followOns.length >= 12) break;
-  }
-
-  // Dedicated "มักเล่นต่อจากนี้" strip — strongest follow-ons from the current song.
-  const upNext: SongRecord[] = [];
-  if (opts.currentId && profile.pairs[opts.currentId]) {
-    for (const [id, n] of Object.entries(profile.pairs[opts.currentId]).sort((a, b) => b[1] - a[1])) {
-      if (exclude.has(id) || n < 1) continue;
-      const song = pool.get(id) ?? await getSong(id);
-      if (!song) continue;
-      upNext.push(song);
-      if (upNext.length >= 6) break;
-    }
-  }
-
-  // Mix buckets round-robin — fav/playlist compete equally with now-playing artist, recent, etc.
-  const slot = Math.max(8, Math.ceil(limit / 2));
-  const forYou = interleave(
-    [
-      takeUnique(sameArtist, exclude, slot),
-      takeUnique(fromOwnedTaste, exclude, slot),
-      takeUnique(fromTasteArtists, exclude, slot),
-      takeUnique(followOns, exclude, slot),
-      takeUnique(recent, exclude, slot),
-      takeUnique(frequent, exclude, slot),
-      takeUnique(similar, exclude, slot)
-    ],
-    limit,
-    exclude
-  );
-
-  return { upNext, forYou };
+  // Reserve favorites and frequent choices for their own group before filling related rows.
+  const forYou = group(rank.filter(r=>r.saved || r.history >= 2 || r.searches >= 2 || r.choices >= 2));
+  const upNext = opts.currentId ? group(rank.filter(r=>r.continuation>0)
+    .sort((a,b)=>Number(!!b.pair)-Number(!!a.pair) || b.continuation+b.score-a.continuation-a.score),true) : [];
+  const fresh = group(rank.filter(r=>r.history<2).sort((a,b)=>a.history-b.history || b.score-a.score));
+  return { upNext, forYou, fresh, reasons };
 }
 
 /** Parse a plausible release year from EMK songInfo fields. */

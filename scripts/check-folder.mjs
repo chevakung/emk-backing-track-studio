@@ -9,7 +9,9 @@ assert.equal(globalThis.navigator?.storage, undefined);
 const { outputFiles } = await build({
   stdin: { contents: `export * from './src/lib/library';
     export * from './src/lib/sqlite';
-    export * from './src/lib/studioBackup';`, resolveDir: process.cwd() },
+    export * from './src/lib/studioBackup';
+    export * from './src/lib/recommend';
+    export {clearRootSession,resolveSongFile,sessionFolder,useSessionFolder} from './src/lib/fsAccess';`, resolveDir: process.cwd() },
   bundle: true, write: false, platform: 'node', format: 'cjs', packages: 'external',
   plugins: [{ name: 'synthetic', setup(b) {
     b.onLoad({ filter: /[\\/]db\.ts$/ }, () => ({ contents: `
@@ -42,7 +44,8 @@ globalThis.window = {
   showOpenFilePicker: async () => [{ getFile: async () => new File([backup], 'test.emkstudio') }]
 };
 globalThis.document = { documentElement: { setAttribute() {} } };
-globalThis.localStorage = { getItem: () => null, setItem() {} };
+const memory = new Map();
+globalThis.localStorage = { getItem: key => memory.get(key) ?? null, setItem: (key,val)=>memory.set(key,val), removeItem:key=>memory.delete(key) };
 const waitIO = () => new Promise(resolve => setImmediate(resolve));
 function folder(count) {
   const changes = new Map();
@@ -68,6 +71,7 @@ function folder(count) {
   };
 }
 await api.openLibraryDb();
+assert.equal((await api.buildRecommendations({})).fresh.length,0);
 async function run(label) {
   reads = opens = progress = peak = 0;
   const start = performance.now();
@@ -88,10 +92,48 @@ const original = (await api.searchSongs('S000000'))[0];
 assert.equal(original.title, 'เพลง 0-1');
 if (process.argv.includes('--bench')) process.exit(0);
 assert.ok(peak >= 1 && peak <= 4 && progress < size / 4);
+const cold = await api.buildRecommendations({});
+assert.equal(cold.fresh.length,5);
+assert.ok(new Set(cold.fresh.map(t=>t.artist)).size>=4);
+const [seed,freq,matched,next,queued,playlistSong] = (await api.searchSongs("",1,6));
 const playlist = await api.createPlaylist('synthetic');
 await api.setSongInPlaylist(playlist.id, original.id, true);
 await api.putChord({ id: 'cue', songId: original.id, source: 'manual', symbol: 'C/E', tick: 0 });
 await api.updateSong(original.id, { title: 'ชื่อตั้งเอง', titleManual: true, favorite: true });
+await api.setSongInPlaylist(playlist.id,playlistSong.id,true);
+await api.updateSong(playlistSong.id,{year:undefined,artist:'',tempo:0,key:'—'});
+for(let i=0;i<4;i++) {
+  api.noteDiscovery(matched,'title');
+  api.noteDiscovery(matched,'artist');
+  api.noteDiscovery(queued,'choice');
+  api.noteSongPlayed(freq);
+}
+api.recordPlayPair(seed.id,next.id,2);
+const startRank = performance.now();
+const rec = await api.buildRecommendations({currentId:seed.id,excludeIds:[queued.id]});
+const ms = performance.now()-startRank;
+const results = [...rec.upNext,...rec.forYou,...rec.fresh].map(t=>t.id);
+assert.ok(results.length>=10 && results.length<=15);
+assert.ok([rec.upNext,rec.forYou,rec.fresh].every(g=>g.length<=5));
+assert.equal(new Set(results).size,results.length);
+assert.ok(!results.includes(seed.id) && !results.includes(queued.id));
+assert.equal(rec.upNext[0].id,next.id);
+assert.equal(rec.reasons.get(freq.id),'เล่นบ่อยของคุณ');
+assert.equal(rec.reasons.get(matched.id),'ค้นหาบ่อย');
+assert.ok(results.includes(original.id));
+assert.ok(results.includes(playlistSong.id));
+assert.ok(!rec.reasons.get(playlistSong.id).includes('ปี'));
+assert.equal(reads,size);
+assert.equal(opens,size);
+console.log('PASS recommendations: empty, cold, artist diversity, history, favorite, playlist, missing fields, queue, no extra file reads', size, Math.round(ms),'ms');
+api.clearRecommendationHistory();
+assert.equal(api.loadRecommendProfile().lastSongId,undefined);
+assert.ok(!memory.has('emk-local-discovery-v1'));
+const cleared=await api.buildRecommendations({});
+assert.ok(cleared.forYou.some(t=>t.id===original.id));
+assert.ok(cleared.forYou.some(t=>t.id===playlistSong.id));
+assert.ok(![...cleared.reasons.values()].some(x=>/ค้นหา|เล่นบ่อย/.test(x)));
+assert.equal((await api.listChords(original.id))[0].symbol,'C/E');
 const repeat = await run('unchanged');
 assert.equal(repeat.root.id, first.root.id);
 assert.equal(repeat.added + repeat.updated, 0);
@@ -112,7 +154,13 @@ async function verify() {
   assert.equal(song.favorite, true);
   assert.equal(song.year, 2022);
   assert.equal(song.lastModified, 2);
-  assert.equal((await api.searchSongs('S000001'))[0].title, 'เพลง 1-2');
+  const replaced = (await api.searchSongs('S000001'))[0];
+  assert.equal(replaced.title, 'เพลง 1-2');
+  const summary = await api.recommendationSongs([replaced.id,replaced.id]);
+  assert.equal(summary.length,1);
+  assert.equal(summary[0].title,'เพลง 1-2');
+  const refreshed = await api.buildRecommendations({excludeIds:[replaced.id]});
+  assert.ok(![...refreshed.upNext,...refreshed.forYou,...refreshed.fresh].some(t=>t.id===replaced.id));
   assert.equal((await api.listChords(song.id))[0].symbol, 'C/E');
   assert.deepEqual(await api.playlistIdsForSong(song.id), [playlist.id]);
 }
@@ -137,4 +185,22 @@ assert.equal(await api.countSongs(), size + 2);
 assert.equal((await api.getSong(original.id)).title, 'ชื่อตั้งเอง');
 assert.equal((await api.listChords(original.id))[0].symbol, 'C/E');
 assert.deepEqual(await api.playlistIdsForSong(original.id), [playlist.id]);
+assert.equal(await api.rootKind(first.root.id),'directory');
+delete window.showDirectoryPicker;
+const sample = Object.assign(new File(['test'],'sample.emk'),{
+  webkitRelativePath:'Mock/sub/sample.emk',metadata:()=>({title:'Synthetic'})
+});
+const session = api.sessionFolder([sample]);
+const attached = await api.addDirectoryToLibrary({session});
+assert.equal(attached.added,1);
+assert.equal(await api.resolveSongFile(attached.root.id,'sub/sample.emk'),sample);
+api.clearRootSession();
+await assert.rejects(api.resolveSongFile(attached.root.id,'sub/sample.emk'),/MISSING_ROOT/);
+api.useSessionFolder(attached.root.id,session,'sub/sample.emk');
+assert.equal(await api.resolveSongFile(attached.root.id,'sub/sample.emk'),sample);
+assert.equal(await api.countSongs(),size+3);
+assert.deepEqual(await api.playlistIdsForSong(original.id),[playlist.id]);
+assert.equal((await api.getSong(original.id)).favorite,true);
+assert.equal((await api.listChords(original.id))[0].symbol,'C/E');
+console.log('PASS: fallback folder import + reconnect without picker');
 console.log('PASS: stable IDs, cancellation, edits, playlists, separate roots and backup round trip', { saved, opens, reads });

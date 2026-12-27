@@ -11,6 +11,7 @@ const { outputFiles } = buildSync({
   stdin: {
     contents: `export * from './src/lib/chords';
       export * from './src/lib/emk';
+      export * from './src/lib/lyrics';
       export * from './src/lib/chordCue';
       export * from './src/lib/guitar';
       export * from './src/components/ChordBox';
@@ -137,7 +138,7 @@ test('unlabeled gap and explicit sections retain sung lines and their chords', (
   const events = [[0, 'Intro'], [1920, 'มา'], [4320, 'ไป'], [4800, 'Solo'], [6720, 'Outro']]
     .map(([tick, text], lineIndex) => ({ tick, text, lineIndex }));
   const lines = api.buildSongbookLines(events, cues([0, 'D'], [1920, 'G'], [4320, 'C']), 480, 8640);
-  assert.deepEqual(lines.filter(l => l.kind === 'instrumental').map(l => l.label), ['Intro', '', 'Solo', 'Outro']);
+  assert.deepEqual(lines.filter(l => l.kind === 'instrumental').map(l => l.label), ['Intro', 'Solo', 'Outro']);
   assert.deepEqual(lines.filter(l => l.kind === 'lyric').map(l => l.syllables[0].chord), ['G', 'C']);
 });
 
@@ -196,11 +197,73 @@ test('the held tail of a lyric does not add a phantom measure to the instrumenta
   const lines = api.buildSongbookLines(events,cues([0,'C'],[1920,'G'],[3840,'Am']),480,5760);
   assert.equal(chartText(lines),'G / Am /');
   assert.equal(lines[1].start,1920);
+  const fill=api.buildSongbookLines([...events,{tick:3840,lineIndex:1,text:'la'}],
+    cues([0,'C'],[1920,'G'],[3840,'Am']),480,4320);
+  assert.equal(fill.length,2);
+  assert.equal(fill[0].tail[0].symbol,'G');
+  assert.equal(fill[1].syllables[0].chord,'Am');
 });
-test('ordinary lyric line breaks do not repeat a held chord', () => {
+test('Thai CUR positions survive combining marks, leading and trailing vowels and real spaces', () => {
+  const text='เก้าอี้  น้ำผึ้ง ปู่ย่า';
+  const bytes=Uint8Array.from(Array.from('\n\n\n\n'+text,c=>c===' '||c==='\n'?c.charCodeAt(0):c.charCodeAt(0)-0xe00+0xa0));
+  const cur=new Uint16Array(Array.from({length:text.length+1},(_,i)=>i));
+  const result=api.buildLyricTimeline(bytes,new Uint8Array(cur.buffer),480);
+  assert.equal(result.events.map(e=>e.text).join(''),text);
+  assert.equal(result.events.at(-1).tick,text.length*20);
+  assert.equal(result.events.find(e=>e.text.startsWith('ป')).tick,(text.indexOf('ป')+1)*20);
+});
+test('held shapes follow each lyric line without adding cues or changing source ticks', () => {
   const events=[0,480,960,1440].map((tick,i)=>({tick,lineIndex:i,text:'la'}));
-  const lines=api.buildSongbookLines(events,cues([0,'C'],[480,'C'],[1440,'G']),480,1920);
-  assert.deepEqual(lines.map(l=>l.syllables[0].chord),['C',undefined,undefined,'G']);
+  const chords=cues([0,'C'],[480,'C'],[1440,'G']);
+  const original=structuredClone(chords);
+  const lines=api.buildSongbookLines(events,chords,480,1920);
+  assert.deepEqual(lines.map(l=>l.syllables[0].chord),['C','C','C','G']);
+  assert.deepEqual(lines.map(l=>l.syllables[0].chordTick),[0,480,480,1440]);
+  assert.deepEqual(lines.map(l=>l.start),[0,480,960,1440]);
+  assert.deepEqual(chords,original);
+  assert.equal(api.chordCue(chords,960,1920,480,0).next,'G');
+});
+test('short vocal break and early pickup show the next lyric with its actual chord', () => {
+  const events=[[240,0],[720,0],[2160,1],[2640,1],[3120,1]].map(([tick,lineIndex])=>({tick,lineIndex,text:'la'}));
+  const chords=cues([0,'C'],[1680,'D/F#'],[2620,'G']);
+  const lines=api.buildSongbookLines(events,chords,480,3600);
+  assert.deepEqual(lines.map(l=>l.kind),['lyric','lyric']);
+  assert.deepEqual(lines.map(l=>l.start),[240,2160]);
+  assert.deepEqual(lines[1].syllables.map(s=>[s.chord,s.chordTick]),[['D/F#',1680],['G',2620],[undefined,undefined]]);
+  assert.equal(lines[1].syllables[0].chordId,chords[1].id);
+  for (const view of [api.KaraokeStage,api.SongbookOverlay]) {
+    for(const tick of [1680,2160,2620,2619,2160,1679,0]) {
+      const html=renderToStaticMarkup(createElement(view,{open:true,events,chords,tick,ppq:480,endTick:3600,keyShift:2,groupMute:{}}));
+      assert.deepEqual([...html.matchAll(/-chord hit">([^<]+)/g)].map(m=>m[1]),[api.chordCue(chords,tick,3600,480,2).shape]);
+    }
+  }
+});
+test('boundary change supersedes the one-bar fill at the next vocal', () => {
+  const events=[0,2400,2880].map((tick,lineIndex)=>({tick,lineIndex,text:'la'}));
+  const lines=api.buildSongbookLines(events,cues([0,'C'],[480,'G'],[2400,'F']),480,3360);
+  assert.deepEqual(lines.map(l=>l.kind),['lyric','lyric','lyric']);
+  assert.deepEqual(lines[0].tail.map(c=>[c.symbol,c.tick,c.barEnd]),[['G',480,true]]);
+  for(const line of lines.slice(1)) assert.deepEqual(line.syllables.map(s=>[s.chord,s.chordTick]),[['F',2400]]);
+});
+test('one bar stays attached to vocals, a pickup belongs to the next line and longer solos keep bars', () => {
+  for(const beats of [3,4]){
+    const bar=beats*480;
+    const meter=[{tick:0,numerator:beats,denominator:4}];
+    const events=[bar-480,2*bar].map((tick,lineIndex)=>({tick,lineIndex,text:'เก้าอี้'}));
+    const chords=cues([0,'C'],[bar,'G'],[bar+480,'Am'],[2*bar-240,'E/G#']);
+    const original=structuredClone(chords);
+    const lines=api.buildSongbookLines(events,chords,480,2*bar+480,meter);
+    assert.equal(lines.length,2);
+    assert.deepEqual(lines[0].tail.map(c=>[c.symbol,c.tick]),[['G',bar],['Am',bar+480]]);
+    assert.equal(lines[1].syllables[0].chord,'E/G#');
+    assert.equal(lines[1].start,bar*2);
+    assert.equal(api.displayStart(lines[1]),bar*2-240);
+    assert.deepEqual(chords,original);
+    events[1].tick=4*bar;
+    const solo=api.buildSongbookLines(events,cues([0,'C'],[bar,'G'],[3*bar,'Am']),480,4*bar+480,meter);
+    assert.equal(chartText(solo),'G / G / Am /');
+    assert.equal(solo.at(-1).syllables[0].chord,'Am');
+  }
 });
 test('optional detail retains deliberate variations without altering the default', () => {
   const data=fixture([[C],[C7,480],[C,960,960]]);

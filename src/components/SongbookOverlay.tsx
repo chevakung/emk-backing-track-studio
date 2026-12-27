@@ -1,14 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChordPreview } from './ChordPreview';
 import { chordCue } from '../lib/chordCue';
-import type { CSSProperties, ReactNode } from 'react';
+import type { ReactNode } from 'react';
+import { LyricRow } from './LyricRow';
 import {
   ChevronDown, Crosshair, Drum, Guitar, Maximize2, Music4, Pause, Play,
   SlidersHorizontal, Volume2, VolumeX, X
 } from 'lucide-react';
 import { transposeChord } from '../lib/chords';
 import { isDecorativeLyricLine } from '../lib/lyrics';
-import { buildSongbookLines, type SongbookLine } from '../lib/songbookLines';
+import { stageRows } from './KaraokeStage';
+import { buildSongbookLines, displayStart, type SongbookLine } from '../lib/songbookLines';
 import type { ChordRecord, LyricEvent, MeterPoint } from '../types';
 
 export type SongbookMuteKey = 'drums' | 'bass' | 'guitar' | 'other';
@@ -75,9 +77,17 @@ export function SongbookOverlay({
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const ignoreScrollUntil = useRef(0);
   const userScrolling = useRef(false);
+  const seekRef = useRef(onSeekPlay);
+  seekRef.current = onSeekPlay;
+  const seek = useCallback((at: number) => {
+    userScrolling.current = false;
+    setFollow(true);
+    seekRef.current(at);
+  }, []);
   const mutedGroupCount = GROUP_OPTS.filter((g) => groupMute[g.key]).length;
 
-  const lines = useMemo<SongbookLine[]>(() => {
+  const chart = useMemo<SongbookLine[]>(() => {
+    if (!open) return [];
     const built = buildSongbookLines(events, chords, ppq, endTick, meters);
     if (built.length) return built;
     return (fallbackLines ?? [])
@@ -88,15 +98,39 @@ export function SongbookOverlay({
         end: i + 1,
         syllables: [{ text, start: i, end: i + 1 }]
       }));
-  }, [events, chords, ppq, endTick, meters, fallbackLines]);
+  }, [open, events, chords, ppq, endTick, meters, fallbackLines]);
 
+  // Measure the actual sheet so every wrapped row can show its opening shape.
+  const [space, setSpace] = useState({ width: 0, font: 0 });
+  useLayoutEffect(() => {
+    const sheet = scrollRef.current?.querySelector<HTMLElement>('.sb-sheet');
+    if (!open || !sheet) return;
+    const measure = () => {
+      const sample = sheet.querySelector<HTMLElement>('.sb-lyric');
+      if (!sample) return;
+      const width = Math.max(1, sample.clientWidth - 12);
+      const font = parseFloat(getComputedStyle(sample).fontSize);
+      setSpace(old => old.width === width && old.font === font ? old : { width, font });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(sheet);
+    const fonts = sheet.ownerDocument.fonts;
+    const refresh = () => setSpace(old => ({ ...old }));
+    fonts.addEventListener('loadingdone', refresh);
+    return () => {
+      fonts.removeEventListener('loadingdone', refresh);
+      observer.disconnect();
+    };
+  }, [open, chart]);
+  const lines = useMemo(() => stageRows(chart, space.width, space.font, keyShift, true), [chart, space, keyShift]);
   let active = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].start <= tick) active = i;
+    if (displayStart(lines[i]) <= tick) active = i;
     else break;
   }
   const current = (cue ?? chordCue(chords, tick, endTick, ppq, keyShift, meters)).current;
-  const started = tick < endTick && lines.length > 0 && lines[active].start <= tick && (events.length > 0 || lines[active].kind === 'instrumental');
+  const started = tick < endTick && lines.length > 0 && displayStart(lines[active]) <= tick && (events.length > 0 || lines[active].kind === 'instrumental');
 
   useEffect(() => {
     if (!open) return;
@@ -226,59 +260,10 @@ export function SongbookOverlay({
         <div className="sb-sheet">
           {lines.map((line, idx) => {
             const isActive = started && idx === active;
-            const done = started && idx < active;
-            return (
-              <div
-                key={idx}
-                className={`sb-line${isActive ? ' active' : ''}${done ? ' past' : ''}${line.kind === 'instrumental' ? ' instrumental' : ''}`}
-                ref={(node) => { lineRefs.current[idx] = node; }}
-              >
-                <button className="sb-seek" type="button" aria-label={`เล่นจากบรรทัด ${idx+1}`} onClick={() => {
-                  userScrolling.current = false;
-                  setFollow(true);
-                  onSeekPlay(line.start);
-                }} />
-                {line.kind === 'instrumental' ? (
-                  <div className="sb-chart">
-                    {line.label && <span className="sb-section">{line.label}</span>}
-                    <span className="sb-chart-chords">
-                      {line.chords.map((c, i) => {
-                        const next = line.chords[i + 1];
-                        const now = isActive && c.symbol === current?.symbol && c.tick <= tick && (!next || next.tick > tick);
-                        return (
-                          <span key={i} className={`sb-step${now ? ' now' : ''}`}>
-                            <b>{transposeChord(c.symbol, keyShift)}</b>
-                            {c.barEnd && <span className="sb-slash">/</span>}
-                          </span>
-                        );
-                      })}
-                    </span>
-                  </div>
-                ) : (
-                  <div className={`sb-lyric${isActive ? ' singing' : done ? ' past' : ' waiting'}`}>
-                    {line.syllables.map((s, i) => {
-                      const span = Math.max(1, s.end - s.start);
-                      const wipe = done ? 1 : isActive ? Math.max(0, Math.min(1, (tick - s.start) / span)) : 0;
-                      return (
-                        <span className="sb-syl" key={i}>
-                          {s.chord ? (
-                            <button type="button" onClick={() => onChord?.(s.chord!)} className={`sb-chord${isActive && s.chord === current?.symbol && (s.chordTick ?? s.start) <= tick && tick < (s.chordEnd ?? Infinity) ? ' hit' : ''}`}>
-                              {transposeChord(s.chord, keyShift)}
-                            </button>
-                          ) : null}
-                          <span
-                            className="sb-text"
-                            style={{ '--wipe': `${(wipe * 100).toFixed(1)}%` } as CSSProperties }
-                          >
-                            {s.text}
-                          </span>
-                        </span>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
+            return <SheetRow key={idx} idx={idx} line={line} lineRefs={lineRefs}
+              isActive={isActive} done={started && idx < active} tick={isActive ? tick : 0}
+              current={isActive ? current?.symbol : undefined} keyShift={keyShift}
+              onChord={onChord} seek={seek} />;
           })}
           <div className="sb-end-pad" aria-hidden="true" />
         </div>
@@ -286,6 +271,47 @@ export function SongbookOverlay({
     </div>
   );
 }
+
+// The playback clock changes every frame. Inactive rows only need to render
+// on layout, key or active-line transitions.
+const SheetRow = memo(function SheetRow({idx,line,lineRefs,isActive,done,tick,current,keyShift,onChord,seek}: {
+  idx:number; line:SongbookLine; lineRefs:{current:(HTMLDivElement | null)[]};
+  isActive:boolean; done:boolean; tick:number; current?:string; keyShift:number;
+  onChord?:Props['onChord']; seek:(tick:number)=>void;
+}) {
+  return (
+    <div
+      className={`sb-line${isActive ? ' active' : ''}${done ? ' past' : ''}${line.kind === 'instrumental' ? ' instrumental' : ''}`}
+      ref={(node) => { lineRefs.current[idx] = node; }}
+    >
+      <button className="sb-seek" type="button" aria-label={`เล่นจากบรรทัด ${idx+1}`} onClick={() => {
+        seek(line.start);
+      }} />
+      {line.kind === 'instrumental' ? (
+        <div className="sb-chart">
+          {line.label && <span className="sb-section">{line.label}</span>}
+          <span className="sb-chart-chords">
+            {line.chords.map((c, i) => {
+              const next = line.chords[i + 1];
+              const now = isActive && c.symbol === current && c.tick <= tick && (!next || next.tick > tick);
+              return (
+                <span key={i} className={`sb-step${now ? ' now' : ''}`}>
+                  <b>{transposeChord(c.symbol, keyShift)}</b>
+                  {c.barEnd && <span className="sb-slash">/</span>}
+                </span>
+              );
+            })}
+          </span>
+        </div>
+      ) : (
+        <div className={`sb-lyric${isActive ? ' singing' : done ? ' past' : ' waiting'}`}>
+          <LyricRow line={line} prefix="sb" tick={tick} active={isActive} done={done}
+            current={current} shift={keyShift} onChord={onChord} />
+        </div>
+      )}
+    </div>
+  );
+});
 
 export function SongbookOpenButton({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
   return (

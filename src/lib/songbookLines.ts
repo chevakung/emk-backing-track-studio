@@ -14,9 +14,14 @@ export interface Syllable {
 
 export interface LyricLine {
   kind: 'lyric';
+  /** Early change in a breath. Seek and lyric wipe still use the actual vocal tick. */
+  previewTick?: number;
   start: number;
   end: number;
   syllables: Syllable[];
+  /** A short instrumental fill following the final syllable. */
+  tail?: InstrumentalLine['chords'];
+  tailWidth?: number;
 }
 
 /** A part without singing (intro, solo, interlude, outro): shown as a songbook chord chart. */
@@ -29,6 +34,10 @@ export interface InstrumentalLine {
 }
 
 export type SongbookLine = LyricLine | InstrumentalLine;
+
+export function displayStart(line: SongbookLine) {
+  return line.kind === 'lyric' ? line.previewTick ?? line.start : line.start;
+}
 
 /** Section markers karaoke authors write in place of lyrics. */
 const SECTION_WORDS: [RegExp, string][] = [
@@ -60,7 +69,7 @@ function sectionLabel(text: string): string | null {
 }
 
 /** Chords sounding in [start, end): the one held over from before, then every change; repeats merged. */
-function chordsBetween(chords: ChordRecord[], start: number, end: number) {
+function chordsBetween(chords: ChordRecord[], start: number, end: number): InstrumentalLine['chords'] {
   const out: { symbol: string; tick: number; id: string }[] = [];
   const opening = [...chords].reverse().find((c) => c.tick <= start);
   if (opening) out.push({ id: opening.id, symbol: opening.symbol, tick: start });
@@ -118,20 +127,38 @@ export function buildSongbookLines(
     line.end = line.syllables[line.syllables.length - 1].end;
   });
 
-  // Lyrics mark changes only. Instrumental bars still need a held shape on each downbeat.
+  // Merge repeated symbols only when looking for changes. Keep source IDs for carried chords.
   const changes = chords.filter((c,i) => i === 0 || c.symbol !== chords[i-1].symbol);
   const lines: SongbookLine[] = [];
   const firstChord = chords[0]?.tick ?? 0;
-  const addSection = (label: string, start: number, end: number, explicit = false) => {
+  const addSection = (label: string, start: number, end: number, explicit = false, beforeVocal = false) => {
     if (end <= start || !chords.length) return;
-    const first = measureAt(start, ppq, meters);
-    // Avoid inserting charts into short breaths between sung lines.
-    if (!explicit && end - start < first.length &&
-        !changes.some(c => c.tick >= start && c.tick < end)) return;
-    // The final sung syllable may end just before the next downbeat. A held
-    // lyric chord in that tail is not another instrumental measure.
-    if (!explicit && first.boundary - start < first.length && first.boundary < end &&
-        !changes.some(c => c.tick >= start && c.tick < first.boundary)) start = first.boundary;
+    let first = measureAt(start, ppq, meters);
+    // Ignore a trailing part-beat before a full fill begins on the downbeat.
+    if (!explicit && end-start>first.length && first.boundary-start<first.length &&
+        first.boundary<end && !changes.some(c=>c.tick>=start && c.tick<first.boundary)) {
+      start = first.boundary;
+      first = measureAt(start, ppq, meters);
+    }
+    const previous = lines.at(-1);
+    const gap = end - start;
+    // A fill lives on the preceding lyric row. A pickup still sounding when
+    // the next phrase begins belongs over its first word, at the original tick.
+    if (previous?.kind === 'lyric' && !label && gap <= first.length && gap > 0) {
+      const bar = gap === first.length;
+      const fill = chordsBetween(changes, start, end);
+      if (!bar && fill[0]?.tick === start && !changes.some(c => c.tick === start)) fill.shift();
+      const last = fill.at(-1);
+      const pickup = beforeVocal && last && end-last.tick < first.length &&
+        !changes.some(c => c.tick === end);
+      if (pickup) fill.pop();
+      if (fill.length) {
+        if (bar && !pickup) fill[fill.length-1].barEnd = true;
+        previous.tail = fill;
+      }
+      return;
+    }
+    if (!explicit && gap < first.length) return;
     const list = chordsBetween(changes, start, end);
     if (!list.length) return;
     let index = 0;
@@ -165,20 +192,32 @@ export function buildSongbookLines(
   raw.forEach((line, i) => {
     if (line.kind === 'marker') {
       const end = raw[i + 1]?.start ?? endTick;
-      addSection(line.label, cursor, end, true);
+      addSection(line.label, cursor, end, !!line.label, raw[i+1]?.kind === 'lyric');
       cursor = end;
       return;
     }
-    addSection('', cursor, line.start, i === 0);
+    addSection('', cursor, line.start, false, true);
     lines.push(line);
     cursor = Math.max(cursor, line.end);
   });
-  addSection('', cursor, endTick, !raw.length);
+  // A short ending with its own chord is still playable.
+  addSection('', cursor, endTick, !raw.length ||
+    (endTick - cursor < measureAt(cursor, ppq, meters).length && changes.some(c => c.tick >= cursor && c.tick < endTick)));
   lines.sort((a, b) => a.start - b.start);
 
-  for (const line of lines) {
+  let opening = -1;
+  for (const [index, line] of lines.entries()) {
     if (line.kind !== 'lyric') continue;
-    const cues = changes.filter(c => c.tick >= line.start && c.tick < line.end);
+    while (opening + 1 < chords.length && chords[opening + 1].tick <= line.start) opening++;
+    const held = chords[opening];
+    const cues = changes.filter(c => c.tick > line.start && c.tick < line.end);
+    if (held) {
+      cues.unshift(held);
+      const prev = lines[index - 1];
+      const lastFill = prev?.kind === 'lyric' ? prev.tail?.at(-1) : undefined;
+      if (held.tick < line.start && (!prev || held.tick >= prev.end) &&
+          (!lastFill || held.tick > lastFill.tick)) line.previewTick = held.tick;
+    }
     const syllables = line.syllables;
     let previous: Syllable | undefined;
     let anchor = 0;
@@ -186,6 +225,9 @@ export function buildSongbookLines(
       // Pin to the closest sung cue. Never move a chord to a different word to make room.
       while (anchor + 1 < syllables.length &&
              Math.abs(syllables[anchor + 1].start - cue.tick) < Math.abs(syllables[anchor].start - cue.tick)) anchor++;
+      if (cue === held) {
+        while (anchor + 1 < syllables.length && !syllables[anchor].text.trim()) anchor++;
+      }
       let target = syllables[anchor];
       if (target.chord) {
         // More than one change during a sustained syllable.
@@ -198,6 +240,7 @@ export function buildSongbookLines(
       if (previous) previous.chordEnd = cue.tick;
       previous = target;
     }
+    if (previous && line.tail) previous.chordEnd = line.tail[0].tick;
   }
   return lines;
 }

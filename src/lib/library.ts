@@ -1,8 +1,11 @@
 import type { LibraryRoot, SongRecord } from '../types';
-import { deleteRootHandle, getRootHandle } from './db';
+import { getRootHandle } from './db';
 import { peekEmkInfo } from './emk';
 import {
   fileFromDirectory,
+  isAccessError,
+  useSessionFolder,
+  type SessionFolder,
   getDirectoryRootHandle,
   persistDirectoryRoot,
   persistLooseFileRoot,
@@ -42,17 +45,19 @@ const uid = () => crypto.randomUUID();
 export { supportsDirectoryPicker, supportsOpenFilePicker };
 
 export async function addDirectoryToLibrary(opts: {
+  session?: SessionFolder;
   signal?: { cancelled: boolean };
   onProgress?: (p: FsProgress & { phase: 'scan' | 'insert' }) => void;
 }): Promise<{ root: LibraryRoot; added: number; updated: number; scanned: number }> {
-  if (!supportsDirectoryPicker()) throw new Error('เบราว์เซอร์นี้ไม่รองรับการผูกโฟลเดอร์ ใช้ Chrome หรือ Edge');
-  const handle = await pickDirectory();
-  if (!handle) throw new Error('cancelled');
+  const { session } = opts;
+  if (!session && !supportsDirectoryPicker()) throw new Error('เบราว์เซอร์นี้ไม่รองรับการเลือกโฟลเดอร์');
+  const handle = session ? null : await pickDirectory();
+  if (!handle && !session) throw new Error('cancelled');
   const check = () => { if (opts.signal?.cancelled) throw new Error('cancelled'); };
   check();
   // A display name is not an identity. Two folders with the same name can be unrelated.
   let previous: LibraryRoot | undefined;
-  for (const candidate of await listRoots()) {
+  if (handle) for (const candidate of await listRoots()) {
     if (candidate.kind !== 'directory') continue;
     const saved = await getRootHandle(candidate.id);
     if (saved?.kind === 'directory' && await handle.isSameEntry(saved.handle)) {
@@ -61,10 +66,10 @@ export async function addDirectoryToLibrary(opts: {
     }
     check();
   }
-  const root: LibraryRoot = previous ?? { id: uid(), name: handle.name, kind: 'directory', createdAt: Date.now() };
+  const root: LibraryRoot = previous ?? { id: uid(), name: handle?.name ?? session!.name, kind: 'directory', createdAt: Date.now() };
   const scan = await beginFolderScan(root, !!previous);
   const concurrency = enrichConcurrency();
-  type Entry = { file: FileSystemFileHandle; name: string; path: string; folder: string };
+  type Entry = { file: FileSystemFileHandle | File; name: string; path: string; folder: string };
   const pending: Entry[] = [];
   let added = 0, updated = 0, scanned = 0, seen = 0;
   let lastProgress = -Infinity;
@@ -85,7 +90,7 @@ export async function addDirectoryToLibrary(opts: {
       while (cursor < entries.length) {
         check();
         const entry = entries[cursor++];
-        const file = await entry.file.getFile();
+        const file = 'getFile' in entry.file ? await entry.file.getFile() : entry.file;
         check();
         const old = known.get(entry.path);
         if (!old || old.size !== file.size || old.lastModified !== file.lastModified ||
@@ -124,7 +129,7 @@ export async function addDirectoryToLibrary(opts: {
       } else {
         seen++;
         if (/\.emk$/i.test(name)) {
-          pending.push({ file: entry as FileSystemFileHandle, name, path, folder: prefix || handle.name });
+          pending.push({ file: entry as FileSystemFileHandle, name, path, folder: prefix || root.name });
           if (pending.length >= 256) await flush();
         } else report(name);
       }
@@ -133,14 +138,26 @@ export async function addDirectoryToLibrary(opts: {
 
   let persisted = false;
   try {
-    await walk(handle, '');
+    if (handle) await walk(handle, '');
+    else if (session) {
+      for (const [path, file] of session.files) {
+        check();
+        seen++;
+        const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : root.name;
+        pending.push({ file, path, name: file.name, folder });
+        if (pending.length >= 256) await flush();
+      }
+    }
     await flush();
     check();
     report('บันทึกรายชื่อเพลง', true);
-    await persistDirectoryRoot(root.id, handle);
-    persisted = true;
+    if (handle) {
+      await persistDirectoryRoot(root.id, handle);
+      persisted = true;
+    }
     check();
     if (!previous || added || updated) scan.commit();
+    if (session) useSessionFolder(root.id, session);
     return { root, added, updated, scanned };
   } catch (err) {
     if (persisted && !previous) await removePersistedRoot(root.id);
@@ -243,7 +260,9 @@ export async function enrichPendingTitles(opts: {
           await updateSong(song.id, { decodeStatus: 'metadata-only' });
         }
         done++;
-      } catch {
+      } catch (err) {
+        // An expired permission isn't a completed metadata read.
+        if (isAccessError(err)) continue;
         // Mark done so a bad file does not block the pending queue forever.
         try {
           await updateSong(song.id, { decodeStatus: 'metadata-only' });
@@ -315,7 +334,7 @@ export async function removeSongFromLibrary(id: string, opts?: { deleteFile?: bo
 export async function wipeLibrary() {
   const roots = await listRoots();
   await clearAllLibrary();
-  for (const r of roots) await deleteRootHandle(r.id);
+  for (const r of roots) await removePersistedRoot(r.id);
 }
 
 export async function reloadSong(id: string) {

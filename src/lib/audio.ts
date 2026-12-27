@@ -5,10 +5,27 @@ export class AudioPlayer {
   private sequencer?: Sequencer;
   private masterGain?: GainNode;
   private ready = false;
+  private currentBank?: ArrayBuffer;
+  private loading?: Promise<void>;
+  private generation = 0;
   private masterMuted = false;
 
   async initialize(soundFont?: ArrayBuffer) {
     if (!soundFont) throw new Error('กรุณาเลือกไฟล์ SoundFont (.sf2/.sf3) ก่อนเล่นเพลง');
+    // The UI passes an immutable buffer. Only transfer a copy when the bank
+    // actually changes, never on another song, stop/start or transposition.
+    while (this.loading) await this.loading;
+    if (this.ready && this.currentBank === soundFont) return this.unlock();
+    this.loading = this.install(soundFont);
+    try {
+      await this.loading;
+      this.currentBank = soundFont;
+    } finally {
+      this.loading = undefined;
+    }
+  }
+
+  private async install(soundFont: ArrayBuffer) {
     if (this.ready && this.synth && this.sequencer) {
       await this.synth.soundBankManager.addSoundBank(soundFont.slice(0), 'user-soundfont');
       await this.unlock();
@@ -69,8 +86,11 @@ export class AudioPlayer {
     startAt = 0,
     autoplay = true
   ) {
+    const generation = ++this.generation;
     await this.initialize(soundFont);
-    await this.context?.resume();
+    if (generation !== this.generation) return false;
+    if (this.context?.state !== 'running') await this.context?.resume();
+    if (generation !== this.generation) return false;
     this.resetGains();
     this.songBinary = midi.slice(0);
     this.channelCount = channelCount;
@@ -93,6 +113,7 @@ export class AudioPlayer {
     else this.sequencer!.pause();
     // Worklet may confirm channels slightly later — keep a short restore pass.
     this.scheduleMixerRestore([0, 50, 200]);
+    return true;
   }
 
   /** Drum pieces split onto ordinary channels still have to play a drum kit. */
@@ -183,6 +204,7 @@ export class AudioPlayer {
   }
   /** Unload song from player entirely. */
   clear() {
+    this.generation++;
     this.sequencer?.pause();
     this.synth?.stopAll(true);
     try {
@@ -200,5 +222,6 @@ export class AudioPlayer {
     this.synth?.destroy();
     void this.context?.close();
     this.ready = false;
+    this.currentBank = undefined;
   }
 }

@@ -245,6 +245,10 @@ ul, ol { list-style: none; }
   border: 0; background: none; padding: 0; text-align: left; min-width: 0;
   font: inherit; color: inherit; width: 100%;
 }
+.side-recs .rec-play { display:grid; place-items:center; min-width:40px; height:40px; border:0; background:transparent; color:var(--accent); }
+.side-recs .queue-text-btn { min-height:36px; }
+.side-head .clear-history { font-size:12px; }
+.rec-reason { display: block; font-size: 12px; line-height: 1.5; color: var(--accent); }
 .rec-hit b {
   display: block; font-weight: 600; font-size: 15px; line-height: 1.25;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -364,6 +368,9 @@ ul, ol { list-style: none; }
   display: grid; place-items: center; padding: 12px 8px;
   text-align: center; color: var(--muted); font-size: 18px; font-weight: 600;
 }
+.root-access { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; align-content: center; padding: 8px; min-height: 140px; }
+.root-access p { width: 100%; text-align: center; overflow-wrap: anywhere; }
+.root-access .btn { min-height: 44px; font-size: 15px; padding-inline: 10px; }
 .stage-empty-cta { display: grid; gap: 10px; justify-items: center; }
 .stage-empty-cta p { margin: 0; font-weight: 600; color: var(--ink); }
 .stage-empty-cta .muted { font-size: 14px; font-weight: 500; color: var(--muted); }
@@ -775,7 +782,8 @@ html:not([data-theme='dark']) .sb-btn.on { color: #fff; }
 .sb-group-item.off em { color: var(--danger); }
 .sb-scroll { flex: 1; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; }
 /* Extra bottom pad so the last lines can scroll up into the follow zone. */
-.sb-sheet { max-width: 720px; margin: 0 auto; padding: 18px 16px min(55vh, 480px); display: grid; gap: 10px; }
+.sb-line, .sb-lyric, .sb-syl { min-width: 0; }
+.sb-sheet { grid-template-columns: minmax(0, 1fr); max-width: 720px; margin: 0 auto; padding: 18px 16px min(55vh, 480px); display: grid; gap: 10px; }
 .sb-line {
   width: 100%; border: 0; background: transparent; color: inherit; text-align: center;
   padding: 12px 10px; border-radius: 14px; cursor: pointer;
@@ -832,10 +840,25 @@ html:not([data-theme='dark']) .sb-btn.on { color: #fff; }
   .sb-line { padding-block: 5px; }
   .sb-lyric { font-size: 20px; }
 }
-/* Chord and Thai text use separate grid rows, including wrapped Songbook lines. */
-.k-syl, .sb-syl { display: inline-grid; grid-template-rows: 1.3em 1.65em; justify-items: start; flex: none; }
-.k-syl .k-chord, .sb-syl .sb-chord { position: relative; inset: auto; align-self: end; margin: 0 .25em .15em 0; grid-row: 1; }
-.k-text, .sb-text { grid-row: 2; }
+/* One shaping run per line. Only the chord labels are absolutely positioned. */
+.k-line, .sb-lyric { width: 100%; font-family: 'IBM Plex Sans Thai', sans-serif; }
+.k-syl, .sb-syl {
+  position: relative; display: block; width: 100%; height: 2.95em; padding-top: 1.3em;
+  white-space: pre; text-align: center; line-height: 1.65;
+}
+.k-syl button.k-chord, .sb-syl button.sb-chord {
+  position: absolute; top: .14em; bottom: auto; margin: 0;
+}
+.k-text, .sb-text { display: inline-block; vertical-align: top; }
+.lyric-unit { display: flex; align-items: center; width: 100%; min-width: 0; }
+.lyric-unit > :first-child { flex: 1; min-width: 0; }
+.lyric-tail {
+  position: relative; flex: none; display: flex; align-items: center; justify-content: safe center;
+  gap: .35em; padding-inline: .25em; border-left: 1px solid var(--muted);
+  color: var(--muted); font: 800 .74em/1.55 Manrope, sans-serif; overflow-x: auto;
+}
+.lyric-tail button { font: inherit; padding: 0 .1em; border: 0; color: var(--chord); background: transparent; }
+.lyric-tail .hit { color: var(--accent); background: var(--sb-active); border-radius: .25em; }
 
 /* Shortcuts, search and frequently used touch targets. */
 button:focus-visible, select:focus-visible, input[type="range"]:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }

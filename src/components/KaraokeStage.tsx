@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
+import { LyricRow, wrapLyrics } from './LyricRow';
 import { isDecorativeLyricLine } from '../lib/lyrics';
 import { chordCue } from '../lib/chordCue';
 import { transposeChord } from '../lib/chords';
-import { buildSongbookLines, type SongbookLine } from '../lib/songbookLines';
+import { buildSongbookLines, displayStart, type SongbookLine } from '../lib/songbookLines';
 import type { ChordRecord, LyricEvent, MeterPoint } from '../types';
 
 interface Props {
@@ -24,13 +24,16 @@ interface Props {
 const useMeasure = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 /** Wrap at timed syllable boundaries so the next row remains visible. */
-function stageRows(lines: SongbookLine[], width: number, font: number, shift: number) {
+export function stageRows(lines: SongbookLine[], width: number, font: number, shift: number, songbook = false) {
   if (!width || !font) return lines;
   const ctx = document.createElement('canvas').getContext('2d');
   if (!ctx) return lines;
   const rows: SongbookLine[] = [];
+  // Local to one layout pass and font size. Never cache across font loads.
+  const widths = new Map<string,number>();
   for (const line of lines) {
     if (line.kind === 'instrumental') {
+      if (songbook) { rows.push(line); continue; }
       let start = 0, used = line.label ? 4 * font : 0;
       ctx.font = `800 ${font * .95}px Manrope, sans-serif`;
       for (let i = 0; i < line.chords.length; i++) {
@@ -48,29 +51,7 @@ function stageRows(lines: SongbookLine[], width: number, font: number, shift: nu
         chords: line.chords.slice(start) });
       continue;
     }
-    let start = 0, used = 0, phrase = 0;
-    const rowStart = (i: number) => Math.min(line.syllables[i].start, line.syllables[i].chordTick ?? Infinity);
-    for (let i = 0; i < line.syllables.length; i++) {
-      const s = line.syllables[i];
-      ctx.font = `700 ${font}px "IBM Plex Sans Thai", sans-serif`;
-      let size = ctx.measureText(s.text).width;
-      if (s.chord) {
-        ctx.font = `800 ${font * .82}px Manrope, sans-serif`;
-        size = Math.max(size, ctx.measureText(transposeChord(s.chord, shift)).width + font * .42);
-      }
-      // Prefer a new chord or a phrase boundary to leaving one word on its own.
-      if (i > start && used >= width * .35 && (s.chord || /\s$/.test(line.syllables[i-1].text))) phrase = i;
-      if (i > start && used + size > width) {
-        const split = phrase > start ? phrase : i;
-        rows.push({ ...line, start: rowStart(start), end: rowStart(split), syllables: line.syllables.slice(start, split) });
-        start = split;
-        used = 0;
-        i = split - 1;
-        continue;
-      }
-      used += size + .5;
-    }
-    rows.push({ ...line, start: rowStart(start), syllables: line.syllables.slice(start) });
+    rows.push(...wrapLyrics(line, ctx, width, font, shift, songbook, widths));
   }
   return rows;
 }
@@ -89,7 +70,13 @@ export function KaraokeStage({ events, chords, tick, ppq, meters, endTick, keySh
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(node);
-    return () => observer.disconnect();
+    const fonts = node.ownerDocument.fonts;
+    const refresh = () => setSpace(old => ({ ...old }));
+    fonts.addEventListener('loadingdone', refresh);
+    return () => {
+      fonts.removeEventListener('loadingdone', refresh);
+      observer.disconnect();
+    };
   }, [diagramOpen]);
   const chart = useMemo(() => buildSongbookLines(events, chords, ppq, endTick, meters), [events, chords, ppq, endTick, meters]);
   const lines = useMemo(() => stageRows(chart, space.width, space.font, keyShift), [chart, space, keyShift]);
@@ -110,10 +97,10 @@ export function KaraokeStage({ events, chords, tick, ppq, meters, endTick, keySh
   // Line being played = last line that has started (line 0 waits before the song reaches it).
   let active = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].start <= tick) active = i;
+    if (displayStart(lines[i]) <= tick) active = i;
     else break;
   }
-  const started = lines[active].start <= tick && tick < endTick;
+  const started = displayStart(lines[active]) <= tick && tick < endTick;
   const current = (cue ?? chordCue(chords, tick, endTick, ppq, keyShift, meters)).current;
   // Even lines live on the top row, odd lines on the bottom row; the other row shows what comes next.
   const rowLines = [0, 1].map((row) => (active % 2 === row ? active : active + 1));
@@ -148,22 +135,8 @@ export function KaraokeStage({ events, chords, tick, ppq, meters, endTick, keySh
               </div>
             ) : (
               <div className="k-line" key={lineIdx}>
-                {line.syllables.map((s, i) => {
-                  const span = Math.max(1, s.end - s.start);
-                  const wipe = done ? 1 : Math.max(0, Math.min(1, (tick - s.start) / span));
-                  return (
-                    <span className="k-syl" key={i}>
-                      {s.chord && (
-                        <button type="button" onClick={() => onChord?.(s.chord!)} className={`k-chord${s.chord === current?.symbol && (s.chordTick ?? s.start) <= tick && tick < (s.chordEnd ?? Infinity) && isActive ? ' hit' : ''}`}>
-                          {transposeChord(s.chord, keyShift)}
-                        </button>
-                      )}
-                      <span className="k-text" style={{ '--wipe': `${(wipe * 100).toFixed(1)}%` } as CSSProperties}>
-                        {s.text}
-                      </span>
-                    </span>
-                  );
-                })}
+                <LyricRow line={line} prefix="k" tick={tick} active={isActive} done={done}
+                  current={current?.symbol} shift={keyShift} onChord={onChord} />
               </div>
             )}
           </div>
