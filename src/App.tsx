@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { loadSoundFont, saveSoundFont } from './lib/db';
 import { decodeEmk } from './lib/emk';
-import { analyzeChords, CHORD_ANALYSIS_VERSION, transposeChord } from './lib/chords';
+import { analyzeChords, chordsForDisplay, CHORD_ANALYSIS_VERSION, parseChordImport, transposeChord } from './lib/chords';
 import { AudioPlayer } from './lib/audio';
 import { secondsToTicks, ticksToSeconds } from './lib/timing';
 import { DRUM_CATEGORIES, routeMidi } from './lib/trackRouting';
@@ -44,12 +44,19 @@ import {
   putTrack,
   renamePlaylist,
   replaceChords,
+  saveChordAnalysis,
+  type AnalysisMode,
   replaceGroups,
   replaceTracks,
   searchSongs,
   setSongInPlaylist,
   updateSong
 } from './lib/sqlite';
+import { ChordAnalysisDialog } from './components/ChordAnalysisDialog';
+import { MixerStrip, isMelodyGuideTrack, liveBucket, type LiveMuteKey } from './components/MixerStrip';
+import { ChordBox } from './components/ChordBox';
+import { ChordPreview } from './components/ChordPreview';
+import { chordCue } from './lib/chordCue';
 import { KaraokeStage } from './components/KaraokeStage';
 import { SongbookOpenButton, SongbookOverlay } from './components/SongbookOverlay';
 import { buildRecommendations, noteSongPlayed, recordPlayPair } from './lib/recommend';
@@ -65,7 +72,6 @@ const SEARCH_LIMIT = 40;
 const SIDE_LIST_LIMIT = 80;
 type QueueEntry = { entryId: string; song: SongRecord };
 type MobileTab = 'play' | 'search' | 'mixer';
-type LiveMuteKey = 'drums' | 'bass' | 'guitar' | 'other';
 type LiveMute = Record<LiveMuteKey, boolean>;
 const LIVE_MUTE_KEY = 'emk-live-mute-v1';
 const DEFAULT_LIVE_MUTE: LiveMute = { drums: false, bass: false, guitar: false, other: false };
@@ -78,21 +84,12 @@ function loadLiveMute(): LiveMute {
     return { ...DEFAULT_LIVE_MUTE };
   }
 }
-function liveBucket(family: string): LiveMuteKey {
-  if (family === 'Drums') return 'drums';
-  if (family === 'Bass') return 'bass';
-  if (family === 'Guitar') return 'guitar';
-  return 'other';
-}
-
 const FAMILY_LABEL: Record<string, string> = {
   Guitar: 'กีตาร์', Keys: 'คีย์บอร์ด', Bass: 'เบส', Drums: 'กลอง', Strings: 'เครื่องสาย',
   Brass: 'เครื่องเป่า', Synth: 'ซินธ์', Organ: 'ออร์แกน', Other: 'อื่น ๆ'
 };
 const familyLabel = (name: string) => FAMILY_LABEL[name] ?? name;
 const trackLabel = (t: TrackMix) => t.name.trim() || `Track ${t.trackIndex + 1}`;
-/** MIDI channel 9 (UI “ช่อง 9”) — guide/melody line to mute by default. */
-const isMelodyGuideTrack = (t: TrackMix) => !t.drumCategory && t.channels.some((c) => c === 8);
 const MAX_VOLUME = 127;
 
 function buildGroups(songId: string, trackRows: TrackMix[], old: GroupMix[]): GroupMix[] {
@@ -170,12 +167,14 @@ export default function App() {
   const [chords, setChords] = useState<ChordRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeSong, setActiveSong] = useState<SongRecord | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const [keyShift, setKeyShift] = useState(0);
   const [tempo, setTempo] = useState(100);
   const [playing, setPlaying] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [position, setPosition] = useState(0);
+  const [chordPreview, setChordPreview] = useState<{ songId: string; generated: ChordRecord[] } | null>(null);
   const [analyzingChords, setAnalyzingChords] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<{ done: number; total: number; name: string; scanning?: boolean } | null>(null);
@@ -187,7 +186,7 @@ export default function App() {
   const [menu, setMenu] = useState<string | null>(null);
   /** Fixed coords so song-row menus aren't clipped by the scrollable list. */
   const [menuPos, setMenuPos] = useState<{ top?: number; bottom?: number; right: number } | null>(null);
-  const [mixerOpen, setMixerOpen] = useState(true);
+  const [mixerOpen, setMixerOpen] = useState(false);
   const [mixerTab, setMixerTab] = useState<'group' | 'track'>('group');
   const [chordsOpen, setChordsOpen] = useState(false);
   const [capo, setCapo] = useState(0);
@@ -241,9 +240,15 @@ export default function App() {
   const lyricEvents = useMemo(() => [...(activeSong?.lyricEvents ?? [])].sort((a, b) => a.tick - b.tick), [activeSong]);
   const songPpq = activeSong?.ppq || 480;
   const songTick = activeSong ? secondsToTicks(position, songPpq, activeSong.tempoMap, activeSong.tempo) : 0;
-  const chordIdx = activeChords.reduce((found, c, i) => (c.tick <= songTick ? i : found), -1);
+  const displayChords = useMemo(() => chordsForDisplay(activeChords), [activeChords]);
   /** Chord shapes shown to the player: transposed key, minus the capo fret. */
   const chordShift = keyShift - capo;
+  const songEndTick = activeSong?.endTick ?? Math.round(secondsToTicks(duration, songPpq, activeSong?.tempoMap, activeSong?.tempo));
+  const cue = chordCue(displayChords, position >= duration ? songEndTick : songTick, songEndTick, songPpq, chordShift, activeSong?.meterMap);
+  const soundingChord = cue.current;
+  const [boxSymbol, setBoxSymbol] = useState('');
+  const selectShape = (symbol: string) => setBoxSymbol(old => old === symbol ? '' : symbol);
+  const box = boxSymbol && <ChordBox shape={transposeChord(boxSymbol, chordShift)} close={() => setBoxSymbol('')} />;
   const originalKey = activeSong && activeSong.key !== '—' ? activeSong.key : null;
   const currentKey = originalKey ? shiftKeyName(originalKey, keyShift) : null;
   const lineStarts = useMemo(() => lyricEvents.filter((e) => e.isLineStart).map((e) => e.tick), [lyricEvents]);
@@ -443,7 +448,16 @@ export default function App() {
   toggleRef.current = () => { if (playing) pauseSong(); else playSong(); };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || importingRef.current) return;
+      if (importingRef.current || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (e.code === 'KeyK' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        setNavOpen(true);
+        if (window.innerWidth <= 900) setMobileTab('search');
+        if (searchInput.current) searchInput.current.focus();
+        else window.setTimeout(() => searchInput.current?.focus(), 0);
+        return;
+      }
+      if (e.code !== 'Space') return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag && ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag)) return;
       e.preventDefault();
@@ -515,8 +529,8 @@ export default function App() {
       });
       if (runId !== importRunRef.current) return;
       await refreshLibrary();
-      if (result.added > 0) {
-        setNotice(`เพิ่มจากโฟลเดอร์ “${result.root.name}” · สแกน ${result.scanned} · ใหม่ ${result.added}`);
+      if (result.added > 0 || result.updated > 0) {
+        setNotice(`เพิ่มจากโฟลเดอร์ “${result.root.name}” · สแกน ${result.scanned} · ใหม่ ${result.added} · อัปเดต ${result.updated}`);
       } else {
         setNotice(`โฟลเดอร์ “${result.root.name}” · สแกน ${result.scanned} · ไม่มีไฟล์ใหม่ (ข้ามซ้ำ)`);
       }
@@ -693,6 +707,8 @@ export default function App() {
     setLoopA(null);
     setLoopB(null);
     if (window.innerWidth <= 900) setNavOpen(false);
+    setChordPreview(null);
+    setBoxSymbol('');
     selectedIdRef.current = song.id;
     setSelectedId(song.id);
     setActiveSong(song);
@@ -795,15 +811,51 @@ export default function App() {
     setSongs((rows) => rows.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   }
 
-  async function ensureChordsForSong(songId: string, midiBuffer: ArrayBuffer) {
+  function confirmChordReplacement() {
+    return window.confirm('เพลงนี้มีคอร์ดที่แก้เองหรือนำเข้าไว้ ต้องการแทนที่คอร์ดทั้งหมดของเพลงนี้หรือไม่?');
+  }
+
+  async function ensureChordsForSong(songId: string, midiBuffer: ArrayBuffer, requested = false) {
     setAnalyzingChords(true);
     try {
       const generated = analyzeChords(midiBuffer, songId);
-      await replaceChords(songId, generated);
-      if (selectedIdRef.current === songId) setChords(generated);
-      if (!generated.length) setNotice('วิเคราะห์คอร์ดไม่ได้ ลองเพิ่มคอร์ดเอง');
+      if (!generated.length) {
+        setNotice('วิเคราะห์คอร์ดไม่ได้ ยังเก็บคอร์ดเดิมไว้');
+        return;
+      }
+      if (requested) {
+        if (selectedIdRef.current === songId) setChordPreview({ songId, generated });
+        return;
+      }
+      const saved = await replaceChords(songId, generated);
+      if (saved && selectedIdRef.current === songId) setChords(generated);
     } catch (e) {
       setNotice(e instanceof Error ? e.message : 'วิเคราะห์คอร์ดไม่สำเร็จ');
+    } finally {
+      setAnalyzingChords(false);
+    }
+  }
+
+  async function applyChordPreview(mode: AnalysisMode) {
+    if (!chordPreview || activeSong?.id !== chordPreview.songId) return;
+    const { songId, generated } = chordPreview;
+    const isCurrent = () => selectedIdRef.current === songId;
+    setChordPreview(null);
+    setAnalyzingChords(true);
+    try {
+      const saved = await saveChordAnalysis(songId, generated, mode, isCurrent, ({ total, manual, imported }) =>
+        window.confirm(`ยืนยันแทนที่คอร์ดทั้งหมดของเพลง “${activeSong.title}” หรือไม่?\n\nคอร์ดเดิม ${total} ตัว รวมถึงที่แก้เอง ${manual} ตัว และนำเข้า ${imported} ตัว จะถูกแทนที่ด้วยคอร์ดอัตโนมัติ ${generated.length} ตัว\nการแทนที่นี้ย้อนกลับไม่ได้`)
+      );
+      if (!saved) return;
+      const updated = await listChords(songId);
+      if (!isCurrent()) return;
+      setChords(updated);
+      setShowChordForm(false);
+      setEditingChord(null);
+      setChordInput('');
+      setNotice(mode === 'keep' ? 'อัปเดตคอร์ดอัตโนมัติแล้ว เก็บคอร์ดที่แก้เองและนำเข้าไว้ครบ' : 'แทนที่คอร์ดทั้งหมดของเพลงนี้แล้ว');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'บันทึกคอร์ดไม่สำเร็จ');
     } finally {
       setAnalyzingChords(false);
     }
@@ -1095,6 +1147,12 @@ export default function App() {
     if (activeSong) void applyMixerRouting(activeSong.id);
   }
 
+  async function setGuideMuted(muted: boolean) {
+    if (!activeSong) return;
+    await Promise.all(activeTracks.filter(isMelodyGuideTrack).map(t => putTrack({ ...t, muted })));
+    if (selectedIdRef.current === activeSong.id) await applyMixerRouting(activeSong.id);
+  }
+
   function goMobileTab(tab: MobileTab) {
     setMobileTab(tab);
     if (tab === 'search') setNavOpen(true);
@@ -1223,14 +1281,16 @@ export default function App() {
   }
   async function importChords(file: File) {
     if (!activeSong) return;
-    const text = await file.text();
-    let rows: { tick?: number; time?: number; symbol?: string; chord?: string }[] = [];
-    if (file.name.toLowerCase().endsWith('.json')) rows = JSON.parse(text);
-    else rows = text.split(/\r?\n/).filter(Boolean).slice(1).map((line) => { const [tick, symbol] = line.split(','); return { tick: Number(tick), symbol: symbol?.trim() }; });
-    const normalized: ChordRecord[] = rows.filter((r) => r.symbol || r.chord).map((r) => ({ id: uid(), songId: activeSong.id, tick: Number(r.tick ?? (r.time ?? 0) * 960), symbol: String(r.symbol ?? r.chord), source: 'import' }));
-    await replaceChords(activeSong.id, normalized);
-    setChords(normalized);
-    setNotice(`นำเข้าคอร์ด ${normalized.length} ตัวแล้ว`);
+    try {
+      const normalized = parseChordImport(await file.text(), file.name.toLowerCase().endsWith('.json'), activeSong);
+      if (selectedIdRef.current !== activeSong.id) return;
+      const saved = await replaceChords(activeSong.id, normalized, confirmChordReplacement);
+      if (!saved || selectedIdRef.current !== activeSong.id) return;
+      setChords(normalized);
+      setNotice(`นำเข้าคอร์ด ${normalized.length} ตัวแล้ว`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'นำเข้าคอร์ดไม่สำเร็จ');
+    }
   }
   function openChordForm(chord?: ChordRecord) {
     setChordsOpen(true);
@@ -1242,13 +1302,15 @@ export default function App() {
 
   async function applyMixerRouting(songId: string) {
     const [trackRows, groupRows] = await Promise.all([listTracks(songId), listGroups(songId)]);
+    if (selectedIdRef.current !== songId) return;
     const soloActive = trackRows.some((t) => t.solo) || groupRows.some((g) => g.solo);
     const routing = routingRef.current?.songId === songId ? routingRef.current.trackChannels : null;
     const channelGain = new Map<number, number>();
     const live = liveMuteRef.current;
     for (const track of trackRows) {
       const group = groupOf(track, groupRows);
-      const liveOff = live[liveBucket(track.family)];
+      const bucket = liveBucket(track);
+      const liveOff = bucket !== 'melody' && live[bucket];
       const audible = !liveOff && !track.muted && !group?.muted && (!soloActive || track.solo || Boolean(group?.solo));
       const gain = audible ? relativeGain(track.volume, track.baseVolume) * (group ? relativeGain(group.volume, group.baseVolume) : 1) : 0;
       const channel = routing?.get(track.drumCategory ? `drum:${track.drumCategory}` : String(track.trackIndex));
@@ -1338,7 +1400,8 @@ export default function App() {
     const updated = { ...editSong, title: editTitle.trim() || editSong.title, artist: editArtist.trim(), key: editKey.trim() || '—', titleManual: true, artistManual: true, keyManual: true };
     setSongs((rows) => rows.map((s) => (s.id === updated.id ? updated : s)));
     setQueue((rows) => rows.map((e) => (e.song.id === updated.id ? { ...e, song: { ...e.song, ...updated } } : e)));
-    if (activeSong?.id === updated.id) setActiveSong(updated);
+    if (activeSong?.id === updated.id) setActiveSong({ ...activeSong, title: updated.title, artist: updated.artist,
+      key: updated.key, titleManual: true, artistManual: true, keyManual: true });
     setEditSong(null);
     setNotice('บันทึกรายละเอียดเพลงแล้ว');
   }
@@ -1419,19 +1482,6 @@ export default function App() {
   if (booting) {
     return <div className="app"><div className="welcome" style={{ margin: 'auto' }}><p className="muted">กำลังเปิดคลังเพลง…</p></div></div>;
   }
-
-  const quickMuteBtn = (key: LiveMuteKey, label: string, icon: ReactNode) => (
-    <button
-      type="button"
-      className={`quick-mute${liveMute[key] ? ' off' : ''}`}
-      aria-pressed={liveMute[key]}
-      title={liveMute[key] ? `เปิด${label} (ล็อกทุกเพลง)` : `ปิด${label} (ล็อกทุกเพลง)`}
-      onClick={() => toggleLiveMute(key)}
-    >
-      {icon}
-      <span>{label}</span>
-    </button>
-  );
 
   return (
     <div className={`app mobile-${mobileTab}`}>
@@ -1539,7 +1589,9 @@ export default function App() {
               <div className="search-block">
                 <label className="search">
                   <Search size={17} />
-                  <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="ค้นหาเพลง, ศิลปิน..." aria-label="ค้นหาเพลง" />
+                  <input ref={searchInput} value={query} onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Escape') setQuery(''); }}
+                    placeholder="ค้นหาเพลง ศิลปิน หรือรหัส" aria-label="ค้นหาเพลง" aria-keyshortcuts="Control+k Meta+k" />
                   {query && <button type="button" onClick={() => setQuery('')} aria-label="ล้างคำค้น"><X size={14} /></button>}
                 </label>
                 {hasSearch && (
@@ -1692,6 +1744,7 @@ export default function App() {
         <main className="player">
           <section className="stage-card">
             <div className="stage-top">
+              <ChordPreview cue={cue} select={selectShape} />
               <div className="stage-actions">
                 <span className="stage-meta">
                   {activeSong
@@ -1706,7 +1759,7 @@ export default function App() {
                 {activeSong && (
                   <>
                     <SongbookOpenButton
-                      disabled={!(lyricEvents.length || activeSong.lyricLines?.length)}
+                      disabled={!(lyricEvents.length || activeSong.lyricLines?.length || displayChords.length)}
                       onClick={() => setSongbookOpen(true)}
                     />
                     <button className={`heart lg${activeSong.favorite ? ' on' : ''}`} aria-label={activeSong.favorite ? 'เอาออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'} aria-pressed={Boolean(activeSong.favorite)} onClick={() => void toggleFavorite(activeSong)}>
@@ -1727,14 +1780,15 @@ export default function App() {
                   </div>
                 ) : !activeSong ? (
                   <div className="stage-empty">ไม่มีเพลงในคิว</div>
-                ) : lyricEvents.length || activeSong.lyricLines?.length ? (
-                  <KaraokeStage events={lyricEvents} chords={activeChords} tick={songTick} ppq={songPpq} endTick={secondsToTicks(duration, songPpq, activeSong.tempoMap, activeSong.tempo)} keyShift={chordShift} fallbackLines={activeSong.lyricLines} />
+                ) : lyricEvents.length || activeSong.lyricLines?.length || displayChords.length ? (
+                  <KaraokeStage diagramOpen={!!box && !songbookOpen} events={lyricEvents} chords={displayChords} tick={songTick} ppq={songPpq} meters={activeSong.meterMap} endTick={songEndTick} onChord={selectShape} keyShift={chordShift} fallbackLines={activeSong.lyricLines} />
                 ) : (
                   <div className="stage-empty">{activeSong.decodeStatus === 'pending' ? 'กำลังรอถอดรหัส…' : 'ไฟล์นี้ไม่มีเนื้อเพลง'}</div>
                 )}
               </div>
               <button className="stage-nav" aria-label="บรรทัดถัดไป" title="ไปบรรทัดเนื้อร้องถัดไป" disabled={!lineStarts.length} onClick={() => jumpLine(1)}><ChevronRight size={26} /></button>
             </div>
+            {!songbookOpen && box}
           </section>
 
           <section className="transport-card">
@@ -1794,23 +1848,11 @@ export default function App() {
             </div>
           </section>
 
-          <section className="quick-mixer" aria-label="ควิกมิกเซอร์ สำหรับเล่นสด">
-            <div className="quick-mixer-head">
-              <SlidersHorizontal size={16} />
-              <b>ควิกมิกเซอร์</b>
-              <span>ล็อกทุกเพลง · ไม่บันทึกแทร็กต่อเพลง</span>
-            </div>
-            <div className="quick-mute-row">
-              {quickMuteBtn('drums', 'กลอง', <Drum size={18} />)}
-              {quickMuteBtn('bass', 'เบส', <Guitar size={18} />)}
-              {quickMuteBtn('guitar', 'กีตาร์', <Guitar size={18} />)}
-              {quickMuteBtn('other', 'อื่น ๆ', <Music4 size={18} />)}
-            </div>
-          </section>
-
           {activeSong && (
             <>
-              <section className="card mixer-card">
+              <MixerStrip tracks={activeTracks} live={liveMute} expanded={mixerOpen}
+                onExpand={() => setMixerOpen(v => !v)} onLive={toggleLiveMute} onGuide={setGuideMuted} />
+              <section className="card mixer-card" id="mixer-details" hidden={!mixerOpen}>
                 <div className="card-head-row">
                   <button className="card-head" onClick={() => setMixerOpen((v) => !v)} aria-expanded={mixerOpen}>
                     {mixerOpen ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
@@ -1881,7 +1923,7 @@ export default function App() {
                   <div className="card-body">
                     <div className="chord-tools">
                       <button className="btn" onClick={() => openChordForm()}><Plus size={16} /> เพิ่มคอร์ดที่ตำแหน่งนี้</button>
-                      <button className="btn" onClick={() => { const m = sessionMidi(); if (m && activeSong) void ensureChordsForSong(activeSong.id, m); }} disabled={analyzingChords || !sessionMidi()}><Sparkles size={16} /> วิเคราะห์ใหม่</button>
+                      <button className="btn" onClick={() => { const m = sessionMidi(); if (m && activeSong) void ensureChordsForSong(activeSong.id, m, true); }} disabled={analyzingChords || !sessionMidi()}><Sparkles size={16} /> วิเคราะห์ใหม่</button>
                       <button type="button" className="link" onClick={(e) => { e.stopPropagation(); openFilePicker(chordImportRef.current); }}>นำเข้าจากไฟล์ .json / .csv</button>
                     </div>
                     {showChordForm && (
@@ -1894,8 +1936,8 @@ export default function App() {
                     )}
                     {activeChords.length === 0 ? <p className="muted">ยังไม่มีคอร์ด</p> : (
                       <ul className="chord-list">
-                        {activeChords.map((c, i) => (
-                          <li key={c.id} className={i === chordIdx ? 'now' : ''}>
+                        {activeChords.map((c) => (
+                          <li key={c.id} className={c.id === soundingChord?.id ? 'now' : ''}>
                             <button className="chord-jump" onClick={() => seekTo(ticksToSeconds(c.tick, songPpq, activeSong.tempoMap, activeSong.tempo))} title="ไปที่ตำแหน่งนี้">
                               <b>{transposeChord(c.symbol, chordShift)}</b>
                               <span>{fmt(ticksToSeconds(c.tick, songPpq, activeSong.tempoMap, activeSong.tempo))}</span>
@@ -1980,6 +2022,10 @@ export default function App() {
       <input ref={chordImportRef} className="sr-file" type="file" accept=".json,.csv" tabIndex={-1} aria-hidden="true" onChange={(e) => { const f = e.target.files?.[0]; if (f) void importChords(f); e.target.value = ''; }} />
 
       {notice && <div className="toast" role="status"><span>{notice}</span><button onClick={() => setNotice('')} aria-label="ปิด"><X size={15} /></button></div>}
+      {chordPreview && activeSong && activeSong.id === chordPreview.songId && selectedId === chordPreview.songId && (
+        <ChordAnalysisDialog title={activeSong.title} current={activeChords} generated={chordPreview.generated}
+          onCancel={() => setChordPreview(null)} onApply={applyChordPreview} />
+      )}
       {clearConfirm && (
         <div className="import-overlay" role="alertdialog" aria-modal="true" aria-labelledby="clear-title" aria-describedby="clear-desc">
           <div className="import-dialog confirm-dialog">
@@ -2045,15 +2091,16 @@ export default function App() {
       )}
       {activeSong && (
         <SongbookOverlay
+          cue={cue} box={box}
           open={songbookOpen}
           songId={activeSong.id}
           title={activeSong.title}
           artist={activeSong.artist}
           events={lyricEvents}
-          chords={activeChords}
+          chords={displayChords}
           tick={songTick}
           ppq={songPpq}
-          endTick={secondsToTicks(duration, songPpq, activeSong.tempoMap, activeSong.tempo)}
+          meters={activeSong.meterMap} endTick={songEndTick} onChord={selectShape}
           keyShift={chordShift}
           fallbackLines={activeSong.lyricLines}
           playing={playing}

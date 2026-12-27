@@ -1,5 +1,5 @@
 import type { LibraryRoot, SongRecord } from '../types';
-import { deleteRootHandle } from './db';
+import { deleteRootHandle, getRootHandle } from './db';
 import { peekEmkInfo } from './emk';
 import {
   fileFromDirectory,
@@ -19,6 +19,7 @@ import {
 } from './fsAccess';
 import { buildSongPack, parseSongPack, prefsToDbRows } from './songPack';
 import {
+  beginFolderScan,
   clearAllLibrary,
   deleteSong,
   getSong,
@@ -43,100 +44,110 @@ export { supportsDirectoryPicker, supportsOpenFilePicker };
 export async function addDirectoryToLibrary(opts: {
   signal?: { cancelled: boolean };
   onProgress?: (p: FsProgress & { phase: 'scan' | 'insert' }) => void;
-}): Promise<{ root: LibraryRoot; added: number; scanned: number }> {
+}): Promise<{ root: LibraryRoot; added: number; updated: number; scanned: number }> {
   if (!supportsDirectoryPicker()) throw new Error('เบราว์เซอร์นี้ไม่รองรับการผูกโฟลเดอร์ ใช้ Chrome หรือ Edge');
   const handle = await pickDirectory();
   if (!handle) throw new Error('cancelled');
-  const root: LibraryRoot = { id: uid(), name: handle.name, kind: 'directory', createdAt: Date.now() };
-  await persistDirectoryRoot(root.id, handle);
-  await insertRoot(root);
+  const check = () => { if (opts.signal?.cancelled) throw new Error('cancelled'); };
+  check();
+  // A display name is not an identity. Two folders with the same name can be unrelated.
+  let previous: LibraryRoot | undefined;
+  for (const candidate of await listRoots()) {
+    if (candidate.kind !== 'directory') continue;
+    const saved = await getRootHandle(candidate.id);
+    if (saved?.kind === 'directory' && await handle.isSameEntry(saved.handle)) {
+      previous = candidate;
+      break;
+    }
+    check();
+  }
+  const root: LibraryRoot = previous ?? { id: uid(), name: handle.name, kind: 'directory', createdAt: Date.now() };
+  const scan = await beginFolderScan(root, !!previous);
+  const concurrency = enrichConcurrency();
+  type Entry = { file: FileSystemFileHandle; name: string; path: string; folder: string };
+  const pending: Entry[] = [];
+  let added = 0, updated = 0, scanned = 0, seen = 0;
+  let lastProgress = -Infinity;
+  const report = (name: string, done = false) => {
+    const now = performance.now();
+    if (!done && now - lastProgress < 100) return;
+    lastProgress = now;
+    opts.onProgress?.({ seen, found: scanned, name, phase: done ? 'insert' : 'scan' });
+  };
 
-  let added = 0;
-  let scanned = 0;
-  let seen = 0;
-  const batch: SongInsert[] = [];
   const flush = async () => {
-    if (!batch.length) return;
-    added += await insertSongsSkipExisting(batch.splice(0, batch.length));
+    if (!pending.length) return;
+    const entries = pending.splice(0);
+    const known = scan.existing(entries.map(e => e.path));
+    const rows: SongInsert[] = [];
+    let cursor = 0;
+    const read = async () => {
+      while (cursor < entries.length) {
+        check();
+        const entry = entries[cursor++];
+        const file = await entry.file.getFile();
+        check();
+        const old = known.get(entry.path);
+        if (!old || old.size !== file.size || old.lastModified !== file.lastModified ||
+            old.status === 'pending' || old.status === 'failed') {
+          const meta = await peekEmkInfo(file);
+          check();
+          const stem = entry.name.replace(/\.emk$/i, '');
+          rows.push({
+            id: old?.id ?? uid(), rootId: root.id, relativePath: entry.path, fileName: entry.name,
+            fileCode: stem.trim().toUpperCase(), folderPath: entry.folder,
+            size: file.size, lastModified: file.lastModified, title: meta.title || stem,
+            artist: meta.artist || '', year: meta.year, decodeStatus: 'metadata-only', importedAt: Date.now()
+          });
+          if (old) updated++;
+          else added++;
+        }
+        scanned++;
+        report(entry.name);
+      }
+    };
+    const results = await Promise.allSettled(Array.from({ length: Math.min(entries.length, concurrency) }, read));
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    check();
+    scan.stage(rows);
+    // Yield even if all file reads came from cache.
+    await new Promise(resolve => setTimeout(resolve, 0));
   };
 
-  // One pass: walk → read songInfo → insert. No deferred re-read of the same files.
-  type DirLike = FileSystemDirectoryHandle & {
-    entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
-  };
-  type FileLike = FileSystemFileHandle & { getFile(): Promise<File> };
-
-  const walk = async (node: FileSystemDirectoryHandle, prefix: string) => {
-    for await (const [name, entry] of (node as DirLike).entries()) {
-      if (opts.signal?.cancelled) throw new Error('cancelled');
+  type Dir = FileSystemDirectoryHandle & { entries(): AsyncIterableIterator<[string, FileSystemHandle]> };
+  const walk = async (dir: FileSystemDirectoryHandle, prefix: string) => {
+    for await (const [name, entry] of (dir as Dir).entries()) {
+      check();
+      const path = prefix ? `${prefix}/${name}` : name;
       if (entry.kind === 'directory') {
-        await walk(entry as FileSystemDirectoryHandle, prefix ? `${prefix}/${name}` : name);
-        continue;
+        await walk(entry as FileSystemDirectoryHandle, path);
+      } else {
+        seen++;
+        if (/\.emk$/i.test(name)) {
+          pending.push({ file: entry as FileSystemFileHandle, name, path, folder: prefix || handle.name });
+          if (pending.length >= 256) await flush();
+        } else report(name);
       }
-      seen++;
-      if (!name.toLowerCase().endsWith('.emk')) {
-        if (seen % 80 === 0) opts.onProgress?.({ seen, found: scanned, name, phase: 'scan' });
-        continue;
-      }
-
-      const relativePath = prefix ? `${prefix}/${name}` : name;
-      const file = await (entry as FileLike).getFile();
-      scanned++;
-      opts.onProgress?.({
-        seen: scanned,
-        found: scanned,
-        name: `อ่านชื่อ · ${name}`,
-        phase: 'insert'
-      });
-
-      let title = name.replace(/\.emk$/i, '');
-      let artist = '';
-      let year: number | undefined;
-      let decodeStatus: SongInsert['decodeStatus'] = 'pending';
-      try {
-        const meta = await peekEmkInfo(file);
-        title = meta.title || title;
-        artist = meta.artist || '';
-        year = meta.year;
-        decodeStatus = 'metadata-only';
-      } catch {
-        /* keep filename */
-      }
-
-      batch.push({
-        id: uid(),
-        rootId: root.id,
-        relativePath,
-        fileName: name,
-        fileCode: name.replace(/\.emk$/i, '').trim().toUpperCase(),
-        folderPath: prefix || handle.name,
-        size: file.size,
-        lastModified: file.lastModified,
-        title,
-        artist,
-        year,
-        decodeStatus,
-        importedAt: Date.now()
-      });
-      if (batch.length >= 40) await flush();
-      if (scanned % 8 === 0) await new Promise((r) => setTimeout(r, 0));
     }
   };
 
+  let persisted = false;
   try {
     await walk(handle, '');
     await flush();
+    check();
+    report('บันทึกรายชื่อเพลง', true);
+    await persistDirectoryRoot(root.id, handle);
+    persisted = true;
+    check();
+    if (!previous || added || updated) scan.commit();
+    return { root, added, updated, scanned };
   } catch (err) {
-    if ((err as Error)?.message === 'cancelled') {
-      await removePersistedRoot(root.id);
-      const { deleteRoot } = await import('./sqlite');
-      await deleteRoot(root.id);
-    }
+    if (persisted && !previous) await removePersistedRoot(root.id);
     throw err;
+  } finally {
+    scan.dispose();
   }
-
-  opts.onProgress?.({ seen, found: scanned, name: '', phase: 'insert' });
-  return { root, added, scanned };
 }
 
 export async function addFilesToLibrary(opts?: {
@@ -258,6 +269,8 @@ export async function applyDecodeToSong(existing: SongRecord, decoded: SongRecor
     channels: decoded.channels,
     checksum: decoded.checksum || existing.checksum,
     tempoMap: decoded.tempoMap,
+    meterMap: decoded.meterMap,
+    endTick: decoded.endTick,
     lyricsText: decoded.lyricsText,
     lyricEvents: decoded.lyricEvents,
     lyricLines: decoded.lyricLines,

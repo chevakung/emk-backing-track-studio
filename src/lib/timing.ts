@@ -5,7 +5,8 @@ export function secondsToTicks(seconds: number, ppq: number, tempoMap: TempoPoin
   const map = tempoMap?.length ? tempoMap : [{ tick: 0, bpm: fallbackBpm || 120 }];
   let elapsed = 0;
   let tick = 0;
-  let bpm = map[0].bpm || 120;
+  // MIDI defaults to 120 BPM until the first explicit tempo event.
+  let bpm = map[0].tick > 0 ? 120 : map[0].bpm || 120;
   for (const point of map) {
     if (point.tick > tick) {
       const segment = ((point.tick - tick) / ppq) * (60 / bpm);
@@ -23,7 +24,8 @@ export function ticksToSeconds(targetTick: number, ppq: number, tempoMap: TempoP
   const map = tempoMap?.length ? tempoMap : [{ tick: 0, bpm: fallbackBpm || 120 }];
   let seconds = 0;
   let tick = 0;
-  let bpm = map[0].bpm || 120;
+  // MIDI defaults to 120 BPM until the first explicit tempo event.
+  let bpm = map[0].tick > 0 ? 120 : map[0].bpm || 120;
   for (const point of map) {
     if (point.tick >= targetTick) break;
     if (point.tick > tick) {

@@ -114,8 +114,7 @@ function migrate(database: Database) {
     CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS idx_songs_root ON songs(rootId);
-    CREATE INDEX IF NOT EXISTS idx_songs_recent ON songs(lastPlayedAt DESC) WHERE lastPlayedAt IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS idx_songs_fav ON songs(favorite, title COLLATE NOCASE) WHERE favorite = 1;
+    -- The recent/favorite indexes are created below, after adding their columns.
     CREATE TABLE IF NOT EXISTS chords (
       id TEXT PRIMARY KEY,
       songId TEXT NOT NULL,
@@ -318,6 +317,85 @@ export async function deleteRoot(rootId: string) {
     throw e;
   }
   schedulePersist();
+}
+
+let scanNumber = 0;
+
+/** Keep incomplete imports out of the library and out of OPFS snapshots. */
+export async function beginFolderScan(root: LibraryRoot, rescan: boolean) {
+  await openLibraryDb();
+  const d = requireDb();
+  const table = `temp.folder_scan_${++scanNumber}`;
+  d.exec(`CREATE TEMP TABLE ${table} (
+    id TEXT, relativePath TEXT, fileName TEXT, fileCode TEXT, folderPath TEXT,
+    size INTEGER, lastModified INTEGER, title TEXT, artist TEXT, year INTEGER,
+    decodeStatus TEXT, importedAt INTEGER
+  )`);
+
+  function existing(paths: string[]) {
+    const stamps = new Map<string, { id: string; size: number; lastModified: number; status: string }>();
+    if (!rescan || !paths.length) return stamps;
+    const rows = d.exec({
+      sql: `SELECT relativePath, id, size, lastModified, decodeStatus FROM songs
+            WHERE rootId = ? AND relativePath IN (${paths.map(() => '?').join(',')})`,
+      bind: [root.id, ...paths], rowMode: 'array', returnValue: 'resultRows'
+    });
+    for (const [path, id, size, modified, status] of rows) {
+      stamps.set(String(path), { id: String(id), size: Number(size), lastModified: Number(modified), status: String(status) });
+    }
+    return stamps;
+  }
+
+  function stage(rows: SongInsert[]) {
+    if (!rows.length) return;
+    // Keep each statement below the 999-variable limit even on older SQLite builds.
+    for (let i = 0; i < rows.length; i += 80) {
+      const part = rows.slice(i, i + 80);
+      d.exec({
+        sql: `INSERT INTO ${table} VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?)').join(',')}`,
+        bind: part.flatMap(s => [s.id, s.relativePath, s.fileName, s.fileCode, s.folderPath,
+          s.size, s.lastModified, s.title, s.artist, s.year ?? null, s.decodeStatus ?? 'pending', s.importedAt])
+      });
+    }
+  }
+
+  function commit() {
+    if (d !== requireDb()) throw new Error('คลังเพลงเปลี่ยนไป กรุณาเลือกโฟลเดอร์อีกครั้ง');
+    d.exec('BEGIN');
+    try {
+      if (!rescan) {
+        d.exec({ sql: 'INSERT INTO roots (id, name, kind, createdAt) VALUES (?, ?, ?, ?)',
+          bind: [root.id, root.name, root.kind, root.createdAt] });
+      } else {
+        if (!d.selectValue('SELECT 1 FROM roots WHERE id = ?', [root.id])) throw new Error('ไม่พบโฟลเดอร์เดิม');
+        // Refresh derived data at next playback. Keep manual/import cues and mixer controls.
+        d.exec(`UPDATE chords SET version = NULL WHERE source = 'auto' AND songId IN (SELECT id FROM ${table})`);
+        d.exec(`UPDATE tracks SET baseVolume = NULL WHERE songId IN (SELECT id FROM ${table})`);
+      }
+      d.exec({
+        sql: `INSERT INTO songs (id, rootId, relativePath, fileName, fileCode, folderPath, size, lastModified,
+                title, artist, year, decodeStatus, importedAt)
+              SELECT id, ?, relativePath, fileName, fileCode, folderPath, size, lastModified,
+                title, artist, year, decodeStatus, importedAt FROM ${table} WHERE true
+              ON CONFLICT(rootId, relativePath) DO UPDATE SET
+                size=excluded.size, lastModified=excluded.lastModified, importedAt=excluded.importedAt,
+                title=CASE WHEN titleManual THEN songs.title ELSE excluded.title END,
+                artist=CASE WHEN artistManual THEN songs.artist ELSE excluded.artist END,
+                year=excluded.year, decodeStatus=excluded.decodeStatus, decodedAt=NULL, decodeMessage=NULL,
+                key=CASE WHEN keyManual THEN songs.key ELSE '—' END,
+                tempo=0, ppq=480, duration=0, trackCount=0, channels='[]', checksum='',
+                tempoMap=NULL, lyricsText=NULL, lyricEvents=NULL, lyricLines=NULL, lyricWarnings=NULL,
+                lyricSyncVersion=NULL, isZxioFormat=0`,
+        bind: [root.id]
+      });
+      d.exec('COMMIT');
+    } catch (err) {
+      d.exec('ROLLBACK');
+      throw err;
+    }
+    schedulePersist();
+  }
+  return { existing, stage, commit, dispose: () => d.exec(`DROP TABLE IF EXISTS ${table}`) };
 }
 
 export type SongInsert = Pick<
@@ -637,6 +715,10 @@ export async function clearAllLibrary() {
 
 export async function listChords(songId: string): Promise<ChordRecord[]> {
   await openLibraryDb();
+  return readChordRows(songId);
+}
+
+function readChordRows(songId: string): ChordRecord[] {
   const rows = requireDb().exec({
     sql: 'SELECT * FROM chords WHERE songId = ? ORDER BY tick',
     bind: [songId],
@@ -651,12 +733,55 @@ export async function listChords(songId: string): Promise<ChordRecord[]> {
   }));
 }
 
-export async function replaceChords(songId: string, chords: ChordRecord[]) {
+export type AnalysisMode = 'keep' | 'all';
+
+export function planChordAnalysis(current: ChordRecord[], generated: ChordRecord[], mode: AnalysisMode) {
+  const protectedRows = current.filter(c => c.source !== 'auto');
+  const occupied = new Set(protectedRows.map(c => c.tick));
+  const inserts = mode === 'keep' ? generated.filter(c => !occupied.has(c.tick)) : generated;
+  return { protectedRows, inserts };
+}
+
+/** Apply a user-requested analysis to the currently selected song only. */
+export async function saveChordAnalysis(
+  songId: string, generated: ChordRecord[], mode: AnalysisMode,
+  isCurrent: () => boolean, confirmAll: (counts: { total: number; manual: number; imported: number }) => boolean
+) {
+  if (!generated.length || generated.some(c => c.songId !== songId || c.source !== 'auto')) return false;
   await openLibraryDb();
+  if (!isCurrent()) return false;
+  // Read again after preview. No async gap between checking, confirming and writing.
+  const current = readChordRows(songId);
+  const { protectedRows, inserts } = planChordAnalysis(current, generated, mode);
+  if (mode === 'all') {
+    if (!confirmAll({
+      total: current.length,
+      manual: protectedRows.filter(c => c.source === 'manual').length,
+      imported: protectedRows.filter(c => c.source === 'import').length
+    })) return false;
+  } else if (mode !== 'keep') return false;
+  if (!isCurrent()) return false;
+  writeChordRows(songId, inserts, mode === 'keep');
+  return true;
+}
+
+export async function replaceChords(songId: string, chords: ChordRecord[], confirmOverwrite?: () => boolean) {
+  if (!chords.length) return false;
+  await openLibraryDb();
+  const d = requireDb();
+  // Check persisted rows immediately before replacement, including edits made during file reads.
+  const protectedRow = d.selectValue("SELECT 1 FROM chords WHERE songId = ? AND source IS NOT 'auto' LIMIT 1", [songId]);
+  if (protectedRow && !confirmOverwrite?.()) return false;
+  writeChordRows(songId, chords, false);
+  return true;
+}
+
+function writeChordRows(songId: string, chords: ChordRecord[], keepUserRows: boolean) {
   const d = requireDb();
   d.exec('BEGIN');
   try {
-    d.exec({ sql: 'DELETE FROM chords WHERE songId = ?', bind: [songId] });
+    const sql = keepUserRows ? "DELETE FROM chords WHERE songId = ? AND source = 'auto'" : 'DELETE FROM chords WHERE songId = ?';
+    d.exec({ sql, bind: [songId] });
     for (const c of chords) {
       d.exec({
         sql: 'INSERT INTO chords (id, songId, tick, symbol, source, confidence, version) VALUES (?, ?, ?, ?, ?, ?, ?)',

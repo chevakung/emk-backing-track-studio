@@ -8,6 +8,12 @@ export interface LyricEvent {
   isLineStart: boolean;
 }
 
+export interface MeterPoint {
+  tick: number;
+  numerator: number;
+  denominator: number;
+}
+
 export interface TempoPoint {
   tick: number;
   bpm: number;
@@ -46,6 +52,9 @@ export interface SongRecord {
   channels: number[];
   checksum: string;
   tempoMap?: TempoPoint[];
+  /** Session-only values from the MIDI, refreshed on every song selection. */
+  meterMap?: MeterPoint[];
+  endTick?: number;
   lyricsText?: string;
   lyricEvents?: LyricEvent[];
   lyricLines?: string[];

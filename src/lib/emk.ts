@@ -273,6 +273,10 @@ export async function decodeEmk(
     base.tempo = Math.round(tempo);
     base.ppq = ppq;
     base.duration = midi.duration;
+    base.endTick = midi.durationTicks;
+    base.meterMap = midi.header.timeSignatures.map(({ ticks, timeSignature }) => ({
+      tick: ticks, numerator: timeSignature[0], denominator: timeSignature[1]
+    }));
     base.trackCount = midi.tracks.length;
     base.channels = [...new Set(trackRows.flatMap((t) => t.channels))];
     base.tempoMap = midi.header.tempos.map((t) => ({ tick: t.ticks, bpm: t.bpm }));

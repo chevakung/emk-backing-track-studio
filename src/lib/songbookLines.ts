@@ -1,5 +1,5 @@
 import { isDecorativeLyricLine } from './lyrics';
-import type { ChordRecord, LyricEvent } from '../types';
+import type { ChordRecord, LyricEvent, MeterPoint } from '../types';
 
 export interface Syllable {
   text: string;
@@ -8,6 +8,8 @@ export interface Syllable {
   chord?: string;
   /** Source ChordRecord.id when pinned from library chords. */
   chordId?: string;
+  chordTick?: number;
+  chordEnd?: number;
 }
 
 export interface LyricLine {
@@ -23,13 +25,10 @@ export interface InstrumentalLine {
   label: string;
   start: number;
   end: number;
-  chords: { symbol: string; tick: number }[];
+  chords: { symbol: string; tick: number; barEnd?: boolean }[];
 }
 
 export type SongbookLine = LyricLine | InstrumentalLine;
-
-const ZERO_WIDTH = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g;
-const NARROW = /[\s.,:;!'"|()\-ilI\u0E32\u0E40-\u0E44]/;
 
 /** Section markers karaoke authors write in place of lyrics. */
 const SECTION_WORDS: [RegExp, string][] = [
@@ -40,8 +39,18 @@ const SECTION_WORDS: [RegExp, string][] = [
 ];
 /** Opening credit lines: "<<RS Promotion>>", "GMM Grammy", phone numbers, a lone key name. */
 const CREDIT_LINE = /^\s*(<<.*>>|>>.*<<)\s*$|^\s*(song|art|artist)\s*:|grammy|promotion|records|ติดต่อ|โทร|\d{2,}-\d{3,}|^\s*[A-G][#b]?m?\s*$/i;
-/** A pause between sung lines at least this many beats long becomes its own section. */
-const MIN_GAP_BEATS = 6;
+/** Meter changes reset the bar grid. Tempo only affects conversion from seconds to ticks. */
+function measureAt(tick: number, ppq: number, meters: MeterPoint[]) {
+  let origin = 0, length = 4 * ppq, next = Infinity;
+  for (const meter of meters) {
+    if (meter.numerator <= 0 || meter.denominator <= 0) continue;
+    if (meter.tick > tick) { next = meter.tick; break; }
+    origin = meter.tick;
+    length = ppq * 4 * meter.numerator / meter.denominator;
+  }
+  const boundary = origin + (Math.floor((tick - origin) / length) + 1) * length;
+  return { length, boundary: Math.min(next, boundary) };
+}
 
 /** Label when the line is a section marker or only dots/arrows; null for a sung line. */
 function sectionLabel(text: string): string | null {
@@ -52,13 +61,13 @@ function sectionLabel(text: string): string | null {
 
 /** Chords sounding in [start, end): the one held over from before, then every change; repeats merged. */
 function chordsBetween(chords: ChordRecord[], start: number, end: number) {
-  const out: { symbol: string; tick: number }[] = [];
+  const out: { symbol: string; tick: number; id: string }[] = [];
   const opening = [...chords].reverse().find((c) => c.tick <= start);
-  if (opening) out.push({ symbol: opening.symbol, tick: start });
+  if (opening) out.push({ id: opening.id, symbol: opening.symbol, tick: start });
   for (const c of chords) {
     if (c.tick <= start || c.tick >= end) continue;
     if (out[out.length - 1]?.symbol === c.symbol) continue;
-    out.push({ symbol: c.symbol, tick: c.tick });
+    out.push({ id: c.id, symbol: c.symbol, tick: c.tick });
   }
   return out;
 }
@@ -68,7 +77,8 @@ export function buildSongbookLines(
   events: LyricEvent[],
   chords: ChordRecord[],
   ppq: number,
-  endTick: number
+  endTick: number,
+  meters: MeterPoint[] = []
 ): SongbookLine[] {
   const byLine = new Map<number, LyricEvent[]>();
   for (const e of events) {
@@ -96,8 +106,6 @@ export function buildSongbookLines(
     raw.push({ kind: 'lyric', start: syllables[0].start, end: syllables[syllables.length - 1].start, syllables });
   }
   raw.sort((a, b) => a.start - b.start);
-  const opening = raw.findIndex((l) => l.kind === 'marker');
-  if (opening > 0 && opening <= 3) raw.splice(0, opening);
   while (raw[0]?.kind === 'lyric' && /^\s*(เพลง|ศิลปิน)\s/.test(raw[0].syllables.map((s) => s.text).join(''))) raw.shift();
 
   raw.forEach((line, i) => {
@@ -112,68 +120,76 @@ export function buildSongbookLines(
 
   const lines: SongbookLine[] = [];
   const firstChord = chords[0]?.tick ?? 0;
-  const addSection = (label: string, start: number, end: number) => {
-    if (end - start < ppq) return;
+  const addSection = (label: string, start: number, end: number, explicit = false) => {
+    if (end <= start || !chords.length) return;
     const list = chordsBetween(chords, start, end);
-    if (list.length) lines.push({ kind: 'instrumental', label, start, end, chords: list });
+    if (!list.length) return;
+    // Avoid inserting charts into short breaths between sung lines.
+    if (!explicit && end - start < measureAt(start, ppq, meters).length &&
+        !list.some(c => c.tick > start)) return;
+    let index = 0;
+    let from = start;
+    let steps: InstrumentalLine['chords'] = [];
+    let bars = 0;
+    for (let tick = start; tick < end;) {
+      const { boundary } = measureAt(tick, ppq, meters);
+      const until = Math.min(boundary, end);
+      if (!(until > tick)) break;
+      // Repeat a held shape at each new bar, including after a signature change.
+      if (index && list[index]?.tick !== tick) {
+        steps.push({ tick, symbol: list[index - 1].symbol });
+      }
+      while (index < list.length && list[index].tick < until) {
+        const cue = list[index++];
+        steps.push({ tick: cue.tick, symbol: cue.symbol });
+      }
+      if (steps.length && until === boundary) steps[steps.length - 1].barEnd = true;
+      if (++bars === 4 || until === end) {
+        if (steps.length) lines.push({ kind: 'instrumental', label, start: from, end: until, chords: steps });
+        label = '';
+        from = until;
+        bars = 0;
+        steps = [];
+      }
+      tick = until;
+    }
   };
   let cursor = Math.min(firstChord, raw[0]?.start ?? 0);
   raw.forEach((line, i) => {
-    const isFirst = !lines.some((l) => l.kind === 'lyric');
     if (line.kind === 'marker') {
-      if (lines.length && line.start < cursor) return;
-      const nextLyric = raw.slice(i + 1).find((l) => l.kind === 'lyric');
-      const start = Math.min(line.start, Math.max(cursor, 0));
-      const end = nextLyric?.start ?? endTick;
-      if (!line.label && end - start < MIN_GAP_BEATS * ppq) return;
-      const generic = !line.label || line.label === 'Instrumental';
-      const label = !generic ? line.label : isFirst ? 'Intro' : nextLyric ? 'Instrumental' : 'Outro';
-      addSection(label, isFirst ? Math.min(start, firstChord) : start, end);
+      const end = raw[i + 1]?.start ?? endTick;
+      addSection(line.label, cursor, end, true);
       cursor = end;
       return;
     }
-    if (line.start - cursor >= MIN_GAP_BEATS * ppq) addSection(isFirst ? 'Intro' : 'Instrumental', cursor, line.start);
+    addSection('', cursor, line.start, i === 0);
     lines.push(line);
     cursor = Math.max(cursor, line.end);
   });
-  if (endTick - cursor >= MIN_GAP_BEATS * ppq) addSection('Outro', cursor, endTick);
+  addSection('', cursor, endTick, !raw.length);
   lines.sort((a, b) => a.start - b.start);
 
   for (const line of lines) {
     if (line.kind !== 'lyric') continue;
-    const offsets: number[] = [];
-    let width = 0;
-    for (const s of line.syllables) {
-      offsets.push(width);
-      for (const ch of s.text.replace(ZERO_WIDTH, '')) width += NARROW.test(ch) ? 0.45 : 1;
-    }
-    const room = (symbol: string) => Math.ceil(symbol.length * 0.8) + 1;
-
-    const placed: { at: number; symbol: string; chordId: string; carried: boolean }[] = [];
-    const held = [...chords].reverse().find((c) => c.tick <= line.start);
-    if (held) placed.push({ at: 0, symbol: held.symbol, chordId: held.id, carried: true });
-    for (const c of chords) {
-      if (c.tick <= line.start || c.tick >= line.end) continue;
-      const prev = placed[placed.length - 1];
-      if (prev && prev.symbol === c.symbol) continue;
-      let at = 0;
-      for (let j = 0; j < line.syllables.length; j++) {
-        if (line.syllables[j].start <= c.tick) at = j;
-        else break;
+    const cues = chordsBetween(chords, line.start, line.end);
+    const syllables = line.syllables;
+    let previous: Syllable | undefined;
+    let anchor = 0;
+    for (const cue of cues) {
+      // Pin to the closest sung cue. Never move a chord to a different word to make room.
+      while (anchor + 1 < syllables.length &&
+             Math.abs(syllables[anchor + 1].start - cue.tick) < Math.abs(syllables[anchor].start - cue.tick)) anchor++;
+      let target = syllables[anchor];
+      if (target.chord) {
+        // More than one change during a sustained syllable.
+        target = { start: cue.tick, end: cue.tick + 1, text: '' };
+        syllables.splice(++anchor, 0, target);
       }
-      if (prev && offsets[at] - offsets[prev.at] < room(prev.symbol)) {
-        if (prev.carried) {
-          placed.pop();
-        } else {
-          while (at < line.syllables.length && offsets[at] - offsets[prev.at] < room(prev.symbol)) at++;
-          if (at >= line.syllables.length) continue;
-        }
-      }
-      placed.push({ at, symbol: c.symbol, chordId: c.id, carried: false });
-    }
-    for (const p of placed) {
-      line.syllables[p.at].chord = p.symbol;
-      line.syllables[p.at].chordId = p.chordId;
+      target.chord = cue.symbol;
+      target.chordId = cue.id;
+      target.chordTick = cue.tick;
+      if (previous) previous.chordEnd = cue.tick;
+      previous = target;
     }
   }
   return lines;

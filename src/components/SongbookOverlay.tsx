@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
+import { ChordPreview } from './ChordPreview';
+import type { chordCue } from '../lib/chordCue';
+import type { CSSProperties, ReactNode } from 'react';
 import {
   ChevronDown, Crosshair, Drum, Guitar, Maximize2, Music4, Pause, Play,
   SlidersHorizontal, Volume2, VolumeX, X
 } from 'lucide-react';
 import { transposeChord } from '../lib/chords';
 import { isDecorativeLyricLine } from '../lib/lyrics';
-import { buildSongbookLines } from '../lib/songbookLines';
-import type { ChordRecord, LyricEvent } from '../types';
+import { buildSongbookLines, type SongbookLine } from '../lib/songbookLines';
+import type { ChordRecord, LyricEvent, MeterPoint } from '../types';
 
 export type SongbookMuteKey = 'drums' | 'bass' | 'guitar' | 'other';
 
@@ -19,7 +21,11 @@ interface Props {
   events: LyricEvent[];
   chords: ChordRecord[];
   tick: number;
+  onChord?: (symbol: string) => void;
+  box?: ReactNode;
+  cue?: ReturnType<typeof chordCue>;
   ppq: number;
+  meters?: MeterPoint[];
   endTick: number;
   keyShift: number;
   fallbackLines?: string[];
@@ -49,6 +55,7 @@ export function SongbookOverlay({
   chords,
   tick,
   ppq,
+  meters,
   endTick,
   keyShift,
   fallbackLines,
@@ -59,19 +66,19 @@ export function SongbookOverlay({
   onTogglePlay,
   onToggleMute,
   onToggleGroup,
-  onSeekPlay
+  onSeekPlay, cue, box, onChord
 }: Props) {
   const hasChords = chords.length > 0;
   const [follow, setFollow] = useState(hasChords);
   const [groupsOpen, setGroupsOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const ignoreScrollUntil = useRef(0);
   const userScrolling = useRef(false);
   const mutedGroupCount = GROUP_OPTS.filter((g) => groupMute[g.key]).length;
 
-  const lines = useMemo(() => {
-    const built = buildSongbookLines(events, chords, ppq, endTick);
+  const lines = useMemo<SongbookLine[]>(() => {
+    const built = buildSongbookLines(events, chords, ppq, endTick, meters);
     if (built.length) return built;
     return (fallbackLines ?? [])
       .filter((l) => !isDecorativeLyricLine(l))
@@ -79,16 +86,16 @@ export function SongbookOverlay({
         kind: 'lyric' as const,
         start: i,
         end: i + 1,
-        syllables: [{ text, start: i, end: i + 1, chord: undefined as string | undefined, chordId: undefined as string | undefined }]
+        syllables: [{ text, start: i, end: i + 1 }]
       }));
-  }, [events, chords, ppq, endTick, fallbackLines]);
+  }, [events, chords, ppq, endTick, meters, fallbackLines]);
 
   let active = 0;
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].start <= tick) active = i;
     else break;
   }
-  const started = lines.length > 0 && lines[active].start <= tick && events.length > 0;
+  const started = lines.length > 0 && lines[active].start <= tick && (events.length > 0 || lines[active].kind === 'instrumental');
 
   useEffect(() => {
     if (!open) return;
@@ -115,7 +122,7 @@ export function SongbookOverlay({
         if (groupsOpen) { setGroupsOpen(false); return; }
         onClose();
       }
-      if (e.key === ' ') { e.preventDefault(); onTogglePlay(); }
+      if (e.key === ' ' && !(e.target instanceof HTMLButtonElement)) { e.preventDefault(); onTogglePlay(); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -200,6 +207,9 @@ export function SongbookOverlay({
           </button>
         </div>
       </header>
+      {cue && onChord && (cue.shape || cue.next || box) && <div className="sb-cues">
+        <ChordPreview cue={cue} select={onChord} />{box}
+      </div>}
 
       <div
         className="sb-scroll"
@@ -217,28 +227,27 @@ export function SongbookOverlay({
             const isActive = started && idx === active;
             const done = started && idx < active;
             return (
-              <button
-                type="button"
+              <div
                 key={idx}
                 className={`sb-line${isActive ? ' active' : ''}${done ? ' past' : ''}${line.kind === 'instrumental' ? ' instrumental' : ''}`}
                 ref={(node) => { lineRefs.current[idx] = node; }}
-                onClick={() => {
+              >
+                <button className="sb-seek" type="button" aria-label={`เล่นจากบรรทัด ${idx+1}`} onClick={() => {
                   userScrolling.current = false;
                   setFollow(true);
                   onSeekPlay(line.start);
-                }}
-              >
+                }} />
                 {line.kind === 'instrumental' ? (
                   <div className="sb-chart">
-                    <span className="sb-section">{line.label}</span>
+                    {line.label && <span className="sb-section">{line.label}</span>}
                     <span className="sb-chart-chords">
                       {line.chords.map((c, i) => {
                         const next = line.chords[i + 1];
                         const now = isActive && c.tick <= tick && (!next || next.tick > tick);
                         return (
                           <span key={i} className={`sb-step${now ? ' now' : ''}`}>
-                            {i > 0 ? <span className="sb-slash">|</span> : null}
                             <b>{transposeChord(c.symbol, keyShift)}</b>
+                            {c.barEnd && <span className="sb-slash">/</span>}
                           </span>
                         );
                       })}
@@ -252,9 +261,9 @@ export function SongbookOverlay({
                       return (
                         <span className="sb-syl" key={i}>
                           {s.chord ? (
-                            <i className={`sb-chord${isActive && s.start <= tick ? ' hit' : ''}`}>
+                            <button type="button" onClick={() => onChord?.(s.chord!)} className={`sb-chord${isActive && (s.chordTick ?? s.start) <= tick && tick < (s.chordEnd ?? Infinity) ? ' hit' : ''}`}>
                               {transposeChord(s.chord, keyShift)}
-                            </i>
+                            </button>
                           ) : null}
                           <span
                             className="sb-text"
@@ -267,7 +276,7 @@ export function SongbookOverlay({
                     })}
                   </div>
                 )}
-              </button>
+              </div>
             );
           })}
           <div className="sb-end-pad" aria-hidden="true" />
